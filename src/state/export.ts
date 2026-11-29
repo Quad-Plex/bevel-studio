@@ -1,13 +1,15 @@
 import { exportBlocker } from '../engine/exportGate';
 import { formatNumber } from '../ui/format';
 import { getEngine } from './engine';
+import { baseName, saveFile } from './saveFile';
 import { useApp } from './store';
 
 /**
  * Export the current bevel as a binary STL, preserving millimetres and origin.
  * Refuses to write a mesh the engine already knows is not watertight, and
  * reports failures instead of leaving an unhandled rejection. Success is
- * confirmed with a notice, because a browser download gives no other signal.
+ * confirmed with a notice, because a browser download gives no other signal; the
+ * desktop build asks where to save (see `saveFile`).
  */
 export async function exportModel(): Promise<void> {
   const state = useApp.getState();
@@ -30,19 +32,17 @@ export async function exportModel(): Promise<void> {
   state.setError(null);
   try {
     const { bytes, name } = await getEngine().exportStl(Uint32Array.from(ids), params);
-    const blob = new Blob([bytes], { type: 'model/stl' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = name;
-    anchor.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+    const saved = await saveFile(bytes, name);
+    if (saved.kind === 'cancelled') {
+      useApp.getState().setNotice('Export cancelled');
+      return;
+    }
 
     const triangles = preview?.meta.triangles;
     useApp
       .getState()
       .setNotice(
-        `Exported ${name} · ${formatNumber(bytes.byteLength / 1024, 0)} KB` +
+        `Exported ${baseName(saved.where)} · ${formatNumber(bytes.byteLength / 1024, 0)} KB` +
           (triangles ? ` · ${formatNumber(triangles)} triangles` : ''),
       );
   } catch (error) {
