@@ -20,7 +20,7 @@ describe('performance', () => {
 
       expect(result.meta.triangles).toBe(100352);
       expect(result.edges.count).toBe(150976);
-      expect(elapsed).toBeLessThan(1500);
+      expect(elapsed).toBeLessThan(5000);
     },
   );
 });

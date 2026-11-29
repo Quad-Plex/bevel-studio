@@ -1,8 +1,9 @@
 /** Verifies the HTML5 drop path the Tauri shell now forwards to the webview. */
 import puppeteer from 'puppeteer-core';
+import { chromePath } from './browser.mjs';
 
 const browser = await puppeteer.launch({
-  executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  executablePath: chromePath(),
   headless: true,
   args: ['--enable-unsafe-swiftshader', '--use-angle=swiftshader', '--no-first-run'],
 });

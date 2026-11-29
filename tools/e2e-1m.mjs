@@ -7,12 +7,13 @@
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import puppeteer from 'puppeteer-core';
+import { chromePath } from './browser.mjs';
 
 const file = process.argv[2] ?? join(tmpdir(), 'bevel-bench', 'cube-1m.stl');
 const url = 'http://localhost:4173/';
 
 const browser = await puppeteer.launch({
-  executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  executablePath: chromePath(),
   headless: true,
   args: ['--enable-unsafe-swiftshader', '--use-angle=swiftshader', '--hide-scrollbars', '--no-first-run'],
   protocolTimeout: 300000,

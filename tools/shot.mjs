@@ -5,6 +5,7 @@
  *   node tools/shot.mjs <url> <out.png> [waitSelector]
  */
 import puppeteer from 'puppeteer-core';
+import { chromePath } from './browser.mjs';
 
 const [url, out, waitSelector] = process.argv.slice(2);
 if (!url || !out) {
@@ -13,7 +14,7 @@ if (!url || !out) {
 }
 
 const browser = await puppeteer.launch({
-  executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  executablePath: chromePath(),
   headless: true,
   args: [
     '--enable-unsafe-swiftshader',

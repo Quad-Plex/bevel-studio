@@ -6,10 +6,11 @@
  * Requires `npm run preview -- --port 4173` to be serving `dist/`.
  */
 import puppeteer from 'puppeteer-core';
+import { chromePath } from './browser.mjs';
 
 const url = process.env.PREVIEW_URL ?? 'http://localhost:4173/?sample=1&audit=1';
 const browser = await puppeteer.launch({
-  executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+  executablePath: chromePath(),
   headless: true,
   args: ['--enable-unsafe-swiftshader', '--use-angle=swiftshader', '--hide-scrollbars'],
 });
