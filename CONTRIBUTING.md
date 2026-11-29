@@ -17,8 +17,10 @@ npm run dev        # http://localhost:5183
 ```
 
 Run `npm run typecheck`, `npm test` and `npm run build` before opening a pull
-request. `npm run acceptance` must stay green when you touch geometry, and
-`npm run stress` must not fail more often than before (`SEEDS=30 CLAMP=on`
+request; if you touched `src-tauri/`, also `cargo fmt`, `cargo clippy -- -D warnings`
+and `cargo test` there (CI runs them on Linux and Windows). `npm run acceptance`
+must stay green when you touch geometry, and `npm run stress` must not fail more
+often than before (`SEEDS=30 CLAMP=on`
 is the run to compare; it prints the failing cases so they can be replayed).
 
 ## Layout

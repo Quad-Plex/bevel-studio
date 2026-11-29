@@ -8,9 +8,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [0.9.1] — 2026-11-29
 
-A maintenance release from a full audit of the code: memory the kernel never
-gave back, two ways past the export gate, a hang, and a good deal of avoidable
-work in the import, preview and brush paths. The geometry is unchanged: 54 hook
+A maintenance release from a full audit of the code: a desktop export that
+wrote nothing, memory the kernel never gave back, two ways past the export gate,
+a repair step that tore flipped meshes apart, a hang, and a good deal of
+avoidable work in the import, preview and brush paths. The geometry is unchanged: 54 hook
 bevels (outside, inside and mixed edges, three widths, three segment counts,
 Auto-limit on and off) produce byte-identical meshes and STL files to 0.9.0, and
 `npm run stress` with 6 seeds per shape and Auto-limit on (234 runs) gives the
@@ -18,6 +19,32 @@ same result, 0 failing, with the same rolling-ball and mitred-corner counts.
 
 ### Fixed
 
+- Export in the desktop build wrote nothing. In 0.9.0 the AppImage showed
+  "Exported hook-base-beveled.stl" and no such file existed anywhere (WebKitGTK
+  has no download handler behind a blob `<a download>`; checked by running the
+  0.9.0 AppImage, which opened no dialog and wrote no file). The desktop build now
+  opens the system's Save dialog (a `save_stl` command in the Rust shell; the bytes
+  go over IPC as a raw body) and writes where you choose, adding `.stl` if you leave
+  it off; cancelling says so instead of reporting an export. Checked in the desktop
+  app on Linux (WebKitGTK): a valid STL with the previewed triangle count was
+  written. The Windows exe takes the same path through the native dialog but could
+  not be run here. The web build still downloads through the browser.
+- The repair pass tore apart a mesh with many flipped triangles. Turning triangles
+  the right way round swaps two of their corners in place, and the half-edge
+  tables built before that were then used by the next step (bow-tie vertices), which
+  saw bow-ties that were not there, split them, closed the "holes" that made and
+  dropped the pieces: half the hook's triangles flipped came back with 154
+  triangles instead of 126, a volume 1.3 % short and not watertight; a cube whose
+  faces were wound against each other lost a third of its triangles. The tables are
+  rebuilt after triangles are flipped, so those meshes now come back exactly as an
+  unflipped file does, and the edge table the analyzer hands over is numbered the
+  way the kernel numbers the repaired mesh.
+- A geometry worker that crashed, or hung on a job, stayed dead (a hang only
+  failed the one request; the worker went on being sent jobs it could not start).
+  It is now replaced after 180 s of silence or at once on a crash, the open file is
+  loaded into the new one from a copy of its bytes, the preview is made again and a
+  notice says so; a file the new worker cannot take either is given up, with an
+  error asking to open it again, rather than tried in a loop.
 - The kernel gave no WASM memory back. Each bevel kept its boolean result, the
   shells it was split into, every retry's solid and the corner spheres it built,
   and the base solid of a replaced document stayed alive too, none of which the
@@ -59,6 +86,31 @@ same result, 0 failing, with the same rolling-ball and mitred-corner counts.
 
 ### Changed
 
+- Results of more than 20 000 triangles are now checked for crossing triangles at
+  export. They were not checked at all (the check was too slow for a live
+  preview), so only watertightness gated them. The worker counts crossings before
+  writing, for any size, and the Checks section says that this result is checked
+  at export. The count itself got a grid broad phase and two cheap rejects (a
+  triangle wholly to one side of the other's plane; two coplanar triangles whose
+  outlines are apart) before the full test, which tests the same pairs and gives
+  the same counts: 270 000 triangles took 5.5 s and take 1.0 s, a million about
+  4 s. The inward-facing check (a thin membrane, only a warning) stays limited to
+  20 000 triangles.
+- The first hover over a large part, and every preview of one, no longer stop the
+  page. The BVH the brush tests occlusion against is built by a worker as soon as a
+  part of more than 20 000 triangles is shown (the brush stays quiet until it
+  arrives), and the smooth-by-angle normals of every mesh above that size are made
+  by the same kind of worker, with the previous mesh on screen meanwhile. Measured
+  in the browser on a 203 000-triangle part: the first hover was a 172 ms stall and
+  is none; three previews held the page for up to 147 ms each and none now does.
+- CI compiles, lints (`clippy -D warnings`), checks the formatting of and tests
+  the Rust shell on Linux and Windows. The release workflow was the only place it
+  was built, so a Cargo or Tauri error showed up when a release was cut. The Rust
+  sources are formatted with `cargo fmt` (4 spaces, as `.editorconfig` says).
+- Two dependencies were added for the desktop save dialog: `tauri-plugin-dialog`
+  (Rust, which brings `rfd`) and `@tauri-apps/api` (JavaScript, only loaded in the
+  desktop build; its minor version has to match the `tauri` crate's, which the
+  Tauri CLI enforces).
 - Import and bevel are two to three times faster on large parts. Measured back to
   back on one machine with `npm run bench` (1 080 000 triangles, 400 edges):
   parse and weld 2.6 s → 0.8 s, repair and edge table 8.7 s → 3.9 s, bevel

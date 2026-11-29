@@ -45,8 +45,20 @@ out different, since the kernel's narrower retries are given a time budget).
 
 Export is gated in the worker, not only in the UI: a result that is not watertight
 or whose triangles cross is refused there (`exportGate.ts`), whatever the main
-thread believed about the preview it was showing. Only then is the result
-serialised to binary STL.
+thread believed about the preview it was showing. A result above
+`CHECK_MAX_TRIANGLES` (20 000) is not counted for crossings while it is edited
+(`crossingsChecked` is false, and the Checks section says so); the worker counts
+them before it writes, with a grid broad phase that costs about what the
+triangles do (a million of them take a few seconds). Only then is the result
+serialised to binary STL. The desktop shell asks the system where to save it
+(`save_stl` in `src-tauri/src/lib.rs`; the bytes go over IPC as a raw body, not
+JSON); the web build downloads it.
+
+A worker that crashes or stays silent for `timeoutMs` (the geometry is synchronous
+and cannot be interrupted) is replaced by `EngineClient`, which keeps a copy of the
+open file's bytes and imports them into the new worker, then tells the app
+(`onRestart`) to ask for its preview again. A file the new worker cannot take
+either is given up (`lost`), not retried.
 
 `bevelMesh` runs in three steps:
 
@@ -173,8 +185,11 @@ watertight, crosses itself or has inverted faces, with the case to replay.
 - **Transfers are copies.** Buffers handed to `postMessage` are copies, never
   the worker's only copy.
 - **Bounded UI work.** No O(n) pass over the full mesh per frame. The brush
-  projects only feature edges and tests occlusion against a BVH of the source
-  mesh, built once on the first hover.
+  projects only feature edges, allocating nothing per edge, and tests occlusion
+  against a BVH of the source mesh. The work that grows with the model and used
+  to stop the page (that BVH, and the smooth-by-angle normals of every mesh
+  shown, per preview) is done by the viewport's own worker (`meshWorker.ts`) above
+  20 000 triangles; until a large part's BVH arrives the brush shows nothing.
 
 ## Module map
 
@@ -187,7 +202,7 @@ watertight, crosses itself or has inverted faces, with the case to replay.
 | `src/engine/bevel/` | Plan (`plan.ts`), sweeps and blends (`sweep.ts`), BVH (`bvh.ts`), boolean and validation (`kernel.ts`), closing of hairline steps (`stitch.ts`) |
 | `src/engine/worker.ts` | Session state, job serialisation, epoch checks |
 | `src/engine/client.ts` | Main-thread façade, coalescing, timeouts, errors |
-| `src/viewport/` | three.js scene, edge overlay, selection brush (`brush.ts`, `surface.ts`, `useEdgeSelection.ts`) |
+| `src/viewport/` | three.js scene, edge overlay, selection brush (`brush.ts`, `surface.ts`, `useEdgeSelection.ts`), mesh worker for BVH and normals (`meshWorker.ts`, `meshClient.ts`) |
 | `src/state/` | zustand store, live preview, export |
 | `src/app/` | Shell layout (stage beside the docked inspector) and global shortcuts |
 | `src/panels/` | Inspector, toolbar, hint bar, shortcuts dialog; `shortcuts.ts` is the one user-facing key map |
@@ -197,6 +212,8 @@ watertight, crosses itself or has inverted faces, with the case to replay.
 
 Vite builds `dist/` with `base: /`; serve it from the origin root. Tauri wraps
 the same output, with a strict CSP that allows the module worker, the WASM
-module and blob downloads. Desktop builds are portable: an AppImage on Linux
-and a bare `.exe` on Windows, produced by `npm run desktop:*` and published by
-`.github/workflows/release.yml`.
+module and the IPC endpoints (`ipc:`, `http://ipc.localhost`). Desktop builds are
+portable: an AppImage on Linux and a bare `.exe` on Windows, produced by
+`npm run desktop:*` and published by `.github/workflows/release.yml`. CI compiles,
+lints (`clippy -D warnings`), formats (`cargo fmt --check`) and tests the Rust shell
+on Linux and Windows too, so a Cargo or Tauri error does not wait for a release.

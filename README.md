@@ -124,6 +124,11 @@ bundles its libraries; mark it executable and run it, or use
 `--appimage-extract-and-run` where FUSE is not available. Cross-building the
 Windows exe on Linux uses `cargo-xwin` plus Clang/LLVM/LLD.
 
+Export in the desktop build opens the system's Save dialog (the `save_stl` command
+in `src-tauri/src/lib.rs`) and writes the file where you choose; the web build
+downloads it through the browser. The web views do not reliably turn a blob
+download into a file: in 0.9.0 the AppImage said it had exported and wrote nothing.
+
 The manual `Release desktop` workflow (`.github/workflows/release.yml`) creates
 a draft release, builds both artifacts on native runners, uploads them directly
 to that release, and publishes it unless `draft: true`. It uses no Actions
@@ -246,10 +251,11 @@ instant. The 1 M import is dominated by the worker's repair pass.
   between rim and fillet shows facets.
 - With auto-limit on, a bevel is limited to half the wall or gap next to it;
   with it off the bevel can cut through thin walls.
-- Self-intersection checking sweeps along the x axis, so it is fast on real
-  results but still quadratic when most triangles span the same x range. It only
-  runs on results up to 20 000 triangles; above that the watertight check is the
-  gate.
+- A result of more than 20 000 triangles is not checked for crossing triangles
+  or inward-facing ones while you edit (the Checks section says so). The crossing
+  check, which gates export, runs when you export, whatever the size, and refuses a
+  result that crosses itself. The inward-facing check (a thin membrane left between
+  two bevels, only a warning) stays limited to 20 000 triangles.
 - Undo and redo cover the edge selection only, not the bevel parameters.
 
 ## Documentation

@@ -28,9 +28,13 @@ npm run version:check -- 0.9.0  # fail if they disagree
 ```
 
 - CI (`.github/workflows/ci.yml`) runs `version:check -> typecheck -> test ->
-  build -> acceptance`. Run those before finishing; `npm run build` does not run
-  tests or acceptance.
-- There is no lint or format script. Do not look for `npm run lint`.
+  build -> acceptance`, and a `desktop` job (Linux and Windows) that builds the web
+  app, then runs `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` on
+  `src-tauri`. Run the first chain before finishing (`npm run build` does not run
+  tests or acceptance); run the Rust commands from `src-tauri/` when you touch it.
+  `npm run typecheck` covers `src/` and `tools/*.ts`.
+- There is no lint or format script for the web code. Do not look for
+  `npm run lint`. Rust is formatted with `cargo fmt` (4 spaces).
 - Geometry changes: `npm run acceptance` must stay green, and compare
   `npm run stress` against `SEEDS=30 CLAMP=on` rather than expecting zero
   failures. The hook perf guard defaults to 2000 ms so a loaded runner cannot

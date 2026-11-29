@@ -15,6 +15,8 @@ through React.
 | `import.ts` | `useStlImport`: file picker, drop handling, hands the bytes to the geometry worker, loading yield, errors |
 | `useEdgeSelection.ts` | Brush selection: hover ring, add / remove strokes, `[` `]`, `A`, undo and redo. Owns the pointer only while the select tool is active and Space is not held |
 | `brush.ts`, `surface.ts` | Which edges a ring covers (allocation-free, runs on every pointer move), BVH occlusion test and surface pick |
+| `meshWorker.ts`, `meshWorkerCore.ts`, `meshClient.ts`, `meshWorkers.ts` | The viewport's own worker: builds a large part's BVH and the creased normals of every mesh above 20 000 triangles off the main thread; the client keeps only the newest request |
+| `creasedCore.ts`, `creasedNormals.ts` | The creased-normal arithmetic on plain arrays (shared with the worker), and its three.js wrapper |
 | `registry.ts` | `getActiveViewport()` — the live controller, or `null` |
 | `theme.ts` | Reads a CSS token for canvas materials |
 | `Viewport.tsx` | Component wiring and overlays |
@@ -83,8 +85,10 @@ class SceneController {
 - **Picking:** `screenToRay(clientX, clientY)` returns a world-space `Ray` in
   model space. Pass a reusable `Ray` as the third argument to avoid allocations.
   `surface.ts` (`SurfaceIndex`) answers ray queries against the *source* mesh with
-  the engine's triangle BVH, built on the first query after a document opens, so
-  hovering a million-triangle part never walks every triangle.
+  the engine's triangle BVH, so hovering a million-triangle part never walks every
+  triangle. A part of up to 20 000 triangles builds its tree on the first query; a
+  larger one is built by the mesh worker as soon as it is shown, and until it arrives
+  `usable` is false and the brush stays quiet (`onReady` wakes it).
 - **Overlay:** `setEdges(table, selection)` is the entry point. The mask is one
   byte per edge id. Passing the same `EdgeTable` object again only refreshes the
   selection buffer — a click or paint stroke never rebuilds the base layer.
