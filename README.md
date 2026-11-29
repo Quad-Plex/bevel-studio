@@ -4,47 +4,89 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A526-informational)](package.json)
 
-A local-first STL bevel editor for printable models. Import a mesh, let Bevel
-Studio find the edges worth beveling, refine the selection by clicking or
-painting, dial in a fillet, and export a watertight STL — without opening a
-modelling suite.
+A local-first STL bevel editor for printable models. Open a mesh, paint the
+edges you want rounded, dial in a fillet and export a watertight STL, without
+opening a modelling suite.
 
-Everything runs on the machine: no upload, no account, no network calls. The
+Everything runs on your machine: no upload, no account, no network calls. The
 desktop build wraps the same web app in a Tauri shell.
 
 ![Bevel Studio workspace](renders/final-loaded.png)
 
+## How it works
+
+1. **Open** an STL: drop it anywhere in the window, press `Ctrl+O`, or try the
+   bundled sample hook. The model is repaired and measured, and the outside
+   edges worth rounding are already selected.
+2. **Refine the edges.** Click or drag over the model to add edges, right-click
+   or drag to remove them. *All outside*, *All inside* and *Clear* act on the
+   whole model. Hold `Space` (or switch to the Orbit tool) to rotate the view.
+3. **Shape the bevel.** Width, segments and profile update the result live; drag
+   a slider or type an exact value. *Original / Bevel* flips between the two.
+4. **Check and export.** The inspector reports whether the result is watertight,
+   how much material changed, and anything the engine had to skip or limit.
+   Export is one click (`Ctrl+S`) and is blocked while the result is not
+   watertight.
+
 ## Features
 
-- **Import** — binary or ASCII STL in millimetres, origin preserved. The repair
-  pipeline welds at 1e-4 mm, fixes winding, drops duplicate and degenerate
-  faces, collapses or flips away sliver triangles (so a 1 µm step between two
-  caps is not a fake sharp edge), fills holes up to 64 edges and removes tiny
-  disconnected shells.
-- **Edges** — canonical edge table with dihedral angle, convexity, per-edge
+- **Import and repair.** Binary or ASCII STL in millimetres, origin preserved.
+  The repair pipeline welds at 1e-4 mm, fixes winding, drops duplicate and
+  degenerate faces, collapses or flips away sliver triangles (so a 1 µm step
+  between two caps is not a fake sharp edge), fills holes up to 64 edges and
+  removes tiny disconnected shells. What it changed is listed under *Checks*.
+- **Edges.** A canonical edge table with dihedral angle, convexity, per-edge
   `maxWidth` and auto-detected candidates (convex, ≥ 20°).
-- **Selection brush** — a ring follows the cursor and highlights exactly the
-  edges a click would change (cyan to add, red to remove). Left click or drag
-  adds, right click or drag (or Alt) removes; `[` / `]` resize the ring. The
-  brush only picks real feature edges (outside, inside or both), never flat
-  triangulation diagonals, and skips edges hidden behind the part. `A` selects
-  all outside candidates; the inspector also selects all inside edges at once.
-  `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo, `F` refits.
-- **Bevel anywhere** — rolling-ball fillets on any selection of outside
-  (convex) and inside (concave) edges, previewed live in a worker:
-  - chains of edges are swept as one seamless solid, across tessellated
-    curves and small irregularities (sliver steps, near-flat creases);
-  - corners where every edge is beveled get a round rolling-ball blend, for
-    any number of faces, inside or outside;
+- **Selection brush.** A ring follows the cursor and highlights exactly the
+  edges a click would change (cyan to add, red to remove). It only picks real
+  feature edges (outside, inside or both, per *Brush picks*), never flat
+  triangulation diagonals, and skips edges hidden behind the part. Every
+  selection change, including the bulk buttons, can be undone.
+- **Bevel anywhere.** Rolling-ball fillets on any selection of outside (convex)
+  and inside (concave) edges, previewed live in a worker:
+  - chains of edges are swept as one seamless solid, across tessellated curves
+    and small irregularities (sliver steps, near-flat creases);
+  - corners where every edge is beveled get a round rolling-ball blend, for any
+    number of faces, inside or outside, and it meets the edge fillets exactly
+    (each fillet ends where the ball leaves its cylinder), whatever the
+    orientation of the model;
+  - two beveled rims that turn a corner over an inside edge nobody selected are
+    carried round it on a circle, so the bevel's footprint is a quarter disc
+    instead of ending in a mitre ridge;
+  - a corner where only two of its outside edges are selected is blended too,
+    and the rounding runs out along the third edge;
   - an inside fillet between two beveled rims makes the rim wrap around it;
   - widths are limited only by real geometry (wall thickness, gaps), never by
     triangle shapes, and a limit ramps along a chain instead of stepping.
 
   The bevel band is tinted light purple so it reads apart from the surface.
-- **View** — toggle a triangle wireframe (`W`) over the shaded model, and force
-  flat or creased shading from the inspector.
-- **Export** — binary STL in the input's units and origin, blocked when the
-  result is not watertight.
+- **Checks.** Watertightness, the volume change against the original, and every
+  warning the kernel raised: limited or skipped edges (with how to fix a
+  limit), separate shells, holes left open, repairs made on import.
+- **View.** Original / Bevel comparison, a triangle wireframe over the shaded
+  model, flat or creased shading, and fit-to-view.
+- **Export.** Binary STL in the input's units and origin, with a confirmation
+  naming the file.
+
+## Keyboard and mouse
+
+`?` opens the same list in the app.
+
+| Action | Input |
+|---|---|
+| Add edges under the brush | Click or drag |
+| Remove them | Right-click or drag, or `Alt` + click |
+| Brush size | `[` and `]` |
+| Select / deselect all detected outside edges | `A` / `Shift+A` |
+| Undo / redo selection | `Ctrl+Z` / `Ctrl+Shift+Z` |
+| Orbit | Hold `Space` and drag, or the Orbit tool (`R`) |
+| Back to the Select tool | `S` |
+| Pan | Middle-drag |
+| Zoom | Mouse wheel, towards the cursor |
+| Fit the model | `F`, or double-click empty space |
+| Compare original and bevel | `C` |
+| Wireframe | `W` |
+| Open an STL / export | `Ctrl+O` / `Ctrl+S` |
 
 ## Requirements
 
@@ -81,9 +123,22 @@ npm run tauri build   # NSIS installer in src-tauri/target/release/bundle/nsis/
 | `npm test` | Vitest suite |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run acceptance` | Reference bevel gate, exits non-zero on drift |
+| `npm run stress` | Random selections, widths and profiles over ~35 shapes; lists every invalid result |
 | `npm run bench` | 1.08 M-triangle import and bevel benchmark |
-| `blender -b --factory-startup --python tools/render-stl.py -- out.png "az,el,x,y,z,dist,lens" a.stl` | Headless render of STL files with wireframe, for visual checks |
 | `npm run tauri <cmd>` | Tauri CLI |
+
+### Visual and browser checks
+
+`tools/e2e-*.mjs` drive the built app in headless Chrome. Start
+`npm run preview -- --port 4173` first, then run one, for example
+`node tools/e2e-controls.mjs`. `tools/shot.mjs <url> <out.png>` takes a
+screenshot once the worker round-trip has finished.
+
+To render STL files with a wireframe in Blender (headless, for visual checks):
+
+```bash
+blender -b --factory-startup --python tools/render-stl.py -- out.png "az,el,x,y,z,dist,lens" a.stl
+```
 
 ## Reference acceptance
 
@@ -93,9 +148,9 @@ in Blender:
 
 | | triangles | volume (mm³) | bbox (mm) |
 |---|---|---|---|
-| source | 140 | 12 871.80 | 47.88 × 62.15 × 35.00 |
+| source (after repair) | 126 | 12 871.35 | 47.88 × 62.15 × 35.00 |
 | hand-made reference | 654 | 12 788.47 | 47.88 × 61.87 × 35.00 |
-| **all convex edges** | 2 146 | **12 828.20** (+0.31 %) | **47.88 × 61.96 × 35.00** |
+| **all convex edges** | 2 138 | **12 828.16** (+0.31 %) | **47.88 × 61.96 × 35.00** |
 
 At a 0.5 mm width every edge keeps the full width; the tool lands within
 0.4 % of the hand-made reference volume and 0.1 mm on the bounding box. The
@@ -107,12 +162,13 @@ watertightness and zero self-intersections, and fails when the shape drifts.
 ```
 src/
   engine/    pure TypeScript: STL I/O, repair, topology, bevel kernel, worker
-  viewport/  three.js scene, edge overlay, picking, selection gestures
-  panels/    inspector, top bar, status bar
+  viewport/  three.js scene, edge overlay, picking, brush selection
+  panels/    inspector, toolbar, hint bar, shortcuts dialog
   ui/        glass component kit, gallery at /?gallery=1
   state/     zustand store, engine client, live preview, export
+  app/       shell layout and global shortcuts
 src-tauri/   Tauri v2 shell, NSIS packaging
-tools/       acceptance, benchmark and browser checks
+tools/       acceptance, stress, benchmark and browser checks
 ```
 
 The engine has no DOM, React or three.js imports, so it runs unchanged in the
@@ -143,26 +199,37 @@ instant. The 1 M import is dominated by the worker's repair pass.
 
 ## Known limitations
 
-- Corner blends are spherical. With a non-circular profile (≠ 0.5) or a
-  chamfer (1 segment) the blend stays round, so it does not match the edge
-  profile exactly.
+- Corner blends are spherical. With a non-circular profile (≠ 0.5) the edge
+  sweeps ease back to circular over one radius next to a corner, so corner
+  and edges meet smoothly; a chamfer (1 segment) still ends in a round corner.
 - Corners that mix outside and inside bevels are mitred, except the common
-  case of an inside fillet between two beveled rims, where the rim wraps
-  around the fillet.
-- A corner where only some of the sharp edges are selected is mitred (the CAD
-  result), not blended.
-- With clamping on, a bevel is limited to half the wall or gap next to it;
-  with clamping off it can cut through thin walls.
+  cases: an inside fillet between two beveled rims (the rims wrap round the
+  fillet), an inside fillet with only one rim selected (the bevel fades out
+  along the other), and two inside fillets round the foot of a block's corner
+  (a revolved fillet, also round a beveled corner edge at profiles from 0.5
+  up; below that the fillets are mitred against the chamfer-like edge, which
+  is what a CAD chamfer does). Other mixes, such as three inside and outside edges with an
+  unselected inside edge, stay mitred and the Inspector says so.
+- A partial corner is blended only when exactly two outside edges are selected
+  and the others there are unselected outside edges. Other partial corners
+  (three or more selected edges with one left out, or a leftover inside edge on
+  a convex corner) are still mitred, which leaves a ridge where the rims meet.
+- Where an inside fillet is selected next to beveled rims, the rim wraps the
+  fillet with straight segments, so its footprint is a polygon and the join
+  between rim and fillet shows facets.
+- With auto-limit on, a bevel is limited to half the wall or gap next to it;
+  with it off the bevel can cut through thin walls.
 - Self-intersection checking is O(n²) and only runs on results up to 20 000
   triangles.
+- Undo and redo cover the edge selection only, not the bevel parameters.
 - WASM heap growth across repeated previews is not measured.
 
 ## Documentation
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — threads, data flow, invariants.
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — setup, conventions, review checklist.
-- [`CHANGELOG.md`](CHANGELOG.md) — release notes.
-- [`SECURITY.md`](SECURITY.md) — reporting a vulnerability.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): threads, data flow, invariants.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md): setup, conventions, review checklist.
+- [`CHANGELOG.md`](CHANGELOG.md): release notes.
+- [`SECURITY.md`](SECURITY.md): reporting a vulnerability.
 
 ## License
 

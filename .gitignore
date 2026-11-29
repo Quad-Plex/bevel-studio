@@ -2,6 +2,7 @@ node_modules/
 dist/
 .verify-*/
 src-tauri/target/
+src-tauri/target-*/
 src-tauri/gen/
 *.log
 

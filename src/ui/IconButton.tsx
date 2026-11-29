@@ -8,6 +8,8 @@ export type IconButtonProps = {
   active?: boolean;
   disabled?: boolean;
   onClick?: () => void;
+  /** Where the tooltip opens; it flips by itself when there is no room. */
+  tooltipSide?: 'top' | 'bottom' | 'left' | 'right';
 };
 
 export function IconButton({
@@ -17,10 +19,11 @@ export function IconButton({
   active,
   disabled = false,
   onClick,
+  tooltipSide,
 }: IconButtonProps) {
   const isToggle = active !== undefined;
   return (
-    <Tooltip content={label}>
+    <Tooltip content={label} side={tooltipSide}>
       <button
         type="button"
         className={`bs-iconbtn bs-iconbtn--${variant}${active ? ' is-active' : ''}`}

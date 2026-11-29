@@ -41,25 +41,115 @@ result to binary STL.
 
 1. **Plan** (`bevel/plan.ts`, no WASM). Vertices joined by sharp edges shorter
    than the irregularity scale (0.2 × width, at most 0.1 mm) become one node,
-   so a sliver step reads as a single corner. Each selected edge gets a
-   geometric width limit from short BVH ray casts along its faces
-   (`bevel/bvh.ts`); node widths are the minimum of their edges and ramp along
-   the selection graph. Every sweep end is either *joined* (it runs past the
-   node and is trimmed by the miter plane against each other selected edge
-   there, and by the planes of other features' faces) or *faded* (the
-   selected run stops in the middle of a crease). Nodes whose features are all
-   selected and of one kind get a rolling-ball vertex blend; an inside fillet
-   between two beveled rims gets a rim chain along its arc.
+   so a sliver step reads as a single corner. With Auto-limit each selected
+   edge gets a width limit from short BVH ray casts along its faces
+   (`bevel/bvh.ts`, `geometricLimit`): a bevel may run at most halfway across
+   either face, measured along the surface (a ray that meets a triangle within
+   20° of the face's normal carries on in that triangle's plane, so a curve cut
+   into facets is one face) and not counting a face that only narrows to one of
+   the edge's own corners (a wedge: the stations beside the corner are dropped
+   when the stations farther away see a much larger extent). Node widths are
+   the minimum of their edges, then limited further by the radius at which each
+   convex corner's rolling ball still fits inside the part (`ballFitRadius`),
+   by how far a gently turning chain's mitred sections can shift
+   (`JOINT_SHIFT`), and by short edges, whose end nodes share one radius. They
+   ramp along the selection graph, but a vertex blend owns the stretch of each
+   edge up to its ring plane at a fixed radius, so the ramp only starts there:
+   the plan is made twice (whenever there is a blend), the first pass finding
+   where the blends reach and which corners are capped, the second ramping and
+   capping from that. One rule holds throughout: the width an edge gets never
+   falls when a wider one is asked for. So no limit may have a threshold in the
+   request (the rays reach the part's diagonal, the ball fit scans from the
+   smallest radius to the first that fails, the wedge exception is a maximum over
+   the radii it covers) and the relaxation uses closed forms, not iterations from
+   the request (`kernel.test.ts` checks it on the hook and three polyhedra). Every
+   sweep end is either *joined* (it runs past the node and is trimmed by the
+   miter plane against each other selected edge there, and by the planes of
+   other features' faces, a wall the edge leaves through overshot by 0.01 mm so
+   the cutter is never coplanar with it) or *faded* (the selected run stops in
+   the middle of a crease). Nodes whose features are all selected and of one
+   kind get a rolling-ball vertex blend, as do corners with three or more
+   selected outside edges beside unselected ones (the unselected edges get a
+   run-out); an inside fillet between two beveled rims gets a rim chain along its
+   arc (sweeps along the arc's facets), or, where the fillet runs out through the
+   face at a slant of 30° or more, a rolling-ball rim (`canalCutter` in
+   `sweep.ts`): the ball touches the fillet well past the facet the edge is on, so
+   a facet's plane would dig into the floor. The ball's path is the offset of the
+   fillet's profile on the plane a radius under the face; the cutter is the
+   union of one convex block per step of the path (planes cut from a cube, the
+   steps overlapping a hair), less the union of the ball's hulls. Whenever a result
+   with such a rim has a defect the kernel makes it again with the facet chain. A blend and its sweeps meet in a butt joint: each sweep ends on the
+   plane through the ball centre perpendicular to its edge (`blendFrame`), and
+   the blend is cut to the cell on the node's side of those planes, so the two
+   never overlap. When the ring plane lies past the end of a short edge (a facet
+   of a curve) the chain's sweeps are trimmed at that plane all the same, on a
+   later edge of the chain; mitre-trimmed at the node, the chain's lower arc was
+   missing between the two planes and its tie-in ended in a flap. Where the clamp has ramped the radius by that plane, the sweep
+   starts there at the blend's own radius instead of being cut. Two more corner
+   cases are planned here. A *wrap*: two outside rims of the same dihedral that
+   turn a corner over an unselected inside edge end on the plane through the
+   node and a revolved section (`buildWrap`) carries the bevel round the corner
+   on a circle (rims of different dihedral stay mitred). The same wrap, as an
+   added fillet, carries two inside fillets round the foot of a block's outside
+   corner: about the corner edge, or about its rounding when that edge is
+   beveled too (profiles from 0.5 up), with the axis moved in behind the walls
+   so the section never crosses it. Such a wrap is added after the cuts, since
+   the rounding of the corner edge would otherwise cut it back. An inside fillet
+   with only one of its two rims selected follows its arc and fades out along
+   the other rim, like the run-out below. A *run-out*: when only
+   some outside edges of a corner are selected, the corner is blended and each
+   unselected outside edge there gets a short sweep that fades to nothing
+   (`RUN_OUT` radii). With a non-circular profile a sweep's section eases back
+   to the circle over `EASE_RADII` radii next to a blend (`Ease` in sweep.ts),
+   because the blend is a sphere and a boxy or chamfer section would meet it in
+   a step. A chain that closes on itself (a circle cut into facets)
+   is marked closed.
 2. **Build** (`bevel/sweep.ts`). Linked sweeps become one seamless chain solid
-   with mitred rings; each section carries a band past the face planes that
-   sweeps away irregularities and keeps the boolean off coplanar faces.
-   Vertex blends are `region − (K ⊕ ball)` with the convex polytopes built by
-   plane enumeration and hulls. Trims only act near their own end.
-3. **Boolean** (`bevel/kernel.ts`). Inside fillets are unioned with the base,
-   outside cuts are unioned and subtracted. The result is cleaned, welded and
-   validated; when it is not watertight or has crossing triangles the kernel
-   retries once with a 1e-4 mm arc inset and keeps the better result. A result
-   that still fails is reported, and the Inspector blocks export.
+   with mitred rings, a closed chain a closed loft with no ends to trim; each
+   section carries a band past the face planes that sweeps away irregularities
+   and keeps the boolean off coplanar faces. The band's feet lean along the face
+   (20° away from the material, at most 0.06 radii high) instead of standing
+   perpendicular to it: where the surface a little beyond the tangent point rises
+   above the face's plane, which it does at every concave kink of a curve cut
+   into facets, a perpendicular foot ended in a wall of that height, a ledge the
+   whole length of the bevel; a leaning one cuts a wedge that ends in a point on
+   the surface. Vertex blends are `region − (K ⊕
+   ball)` with the convex polytopes built by plane enumeration and hulls (the
+   search box grows until it holds the apex of a sharp spike); the ball's facets
+   are bent onto the corner's face normals so its great circles are the sweeps'
+   arc circles and the two surfaces meet vertex to vertex. A chain end's trim
+   planes act only inside a tube that follows the chain's first edges from that
+   end (`endRegion`), never in a cube around the node.
+3. **Boolean** (`bevel/kernel.ts`). Inside fillets (cut back to the part's convex
+   hull first, since material is only ever added inside it; where one runs out
+   through a wall, at a slant or not, only that wall ends it, so it meets the rims
+   around it flush) are unioned with the base,
+   outside cuts are unioned and subtracted; a cutter that is not a valid solid
+   is left out and the boolean redone. Temporaries are freed as soon as they are
+   spent, since the garbage collector cannot see the WASM heap filling. The
+   result is cleaned, welded and validated; when it is not watertight or has
+   crossing triangles (specks under 20 µm, and slivers lying within 30 µm of
+   the surface they cross, are not counted), or triangles facing into the part (a thin
+   membrane; counted with the BVH), the kernel retries without the leaning feet on the
+   chains near the crossing, then on all, then with
+   plain corner profiles, then with the arcs pulled in by 1e-4 mm and 2e-3 mm,
+   keeping the best result. A result that still fails is
+   reported, and the Inspector blocks export. After the weld, `bevel/stitch.ts`
+   closes the hairline steps where two cutters' surfaces meet a few tens of
+   microns apart (a corner's sphere beside the sweep past a short facet, a bevel
+   against the wall it ties into): it collapses the short edges of the thin
+   triangles standing in a fold, so nothing moves by more than half the step
+   (at most 2 % of the width), the part's own vertices never move, and the
+   stitched mesh is dropped unless it is still a valid solid of the same volume
+   with no more crossings or inward-facing triangles than before. If the result
+   (even narrowed) still crosses itself, the whole bevel is retried at 0.97, 0.6,
+   0.4 and 0.2 of the width, with the width each edge got scaled too (also with
+   Auto-limit off, whose planner limits, such as a chain's inside folding over, are
+   the ones being narrowed).
+
+`npm run stress` (`tools/stress.ts`) runs random selections, widths, segments
+and profiles over ~35 shapes and the hook and reports every result that is not
+watertight, crosses itself or has inverted faces, with the case to replay.
 
 ## Invariants
 
@@ -82,12 +172,14 @@ result to binary STL.
 | `src/engine/io/stl.ts` | Parse, weld, STL serialisation |
 | `src/engine/repair/` | Mesh repair pipeline |
 | `src/engine/topo/` | Canonical edges, union-find, metadata |
-| `src/engine/bevel/` | Plan (`plan.ts`), sweeps and blends (`sweep.ts`), BVH (`bvh.ts`), boolean and validation (`kernel.ts`) |
+| `src/engine/bevel/` | Plan (`plan.ts`), sweeps and blends (`sweep.ts`), BVH (`bvh.ts`), boolean and validation (`kernel.ts`), closing of hairline steps (`stitch.ts`) |
 | `src/engine/worker.ts` | Session state, job serialisation, epoch checks |
 | `src/engine/client.ts` | Main-thread façade, coalescing, timeouts, errors |
 | `src/viewport/` | three.js scene, edge overlay, selection brush (`brush.ts`, `surface.ts`, `useEdgeSelection.ts`) |
 | `src/state/` | zustand store, live preview, export |
-| `src/panels/`, `src/ui/` | Inspector, status bar, glass component kit |
+| `src/app/` | Shell layout (stage beside the docked inspector) and global shortcuts |
+| `src/panels/` | Inspector, toolbar, hint bar, shortcuts dialog; `shortcuts.ts` is the one user-facing key map |
+| `src/ui/` | Glass component kit; `/?gallery=1` shows every control |
 
 ## Build and packaging
 

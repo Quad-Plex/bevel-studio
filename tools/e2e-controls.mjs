@@ -19,17 +19,14 @@ try {
   await page.goto('http://localhost:4173/?sample=1', { waitUntil: 'networkidle0' });
   await page.waitForSelector('.inspector', { timeout: 60000 });
 
-  const count = async () => {
-    const text = await page.$eval('.statusbar', (el) => el.textContent ?? '');
-    const match = text.match(/(\d+) of (\d+) candidates/);
-    return match ? Number(match[1]) : -1;
-  };
+  // The inspector's edge summary carries the live counts as data attributes.
+  const count = () => page.$eval('[data-edge-summary]', (el) => Number(el.dataset.selected));
 
   const before = await count();
   const points = [
-    [350, 240], [450, 200], [600, 250], [800, 300], [950, 280],
-    [300, 400], [300, 550], [880, 400], [880, 500], [500, 720],
-    [650, 740], [750, 700], [1050, 480], [400, 330], [700, 330],
+    [516, 275], [190, 500], [678, 560], [517, 666], [820, 300],
+    [350, 240], [450, 260], [600, 310], [955, 430], [800, 690],
+    [250, 330], [400, 380], [700, 330], [900, 280], [960, 560],
   ];
 
   let after = before;

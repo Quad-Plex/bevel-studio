@@ -169,6 +169,56 @@ export function LayersIcon(props: IconProps) {
   );
 }
 
+/** A tilted orbit ring around a centre: reads as "turn the model", not "reload". */
+export function OrbitIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <ellipse cx="10" cy="10" rx="7.4" ry="3.1" transform="rotate(-28 10 10)" />
+      <circle cx="10" cy="10" r="2.1" />
+      <path d="M15.6 4.6 16.9 7.7 13.6 7.6" />
+    </Icon>
+  );
+}
+
+export function FolderOpenIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M2.8 15.6V5.2a1 1 0 0 1 1-1h3.6l1.7 1.9h5.1a1 1 0 0 1 1 1v1.7" />
+      <path d="M2.8 15.6 4.9 9.5a1 1 0 0 1 .95-.7h10.6a.7.7 0 0 1 .66.93L15.1 15a1 1 0 0 1-.95.7z" />
+    </Icon>
+  );
+}
+
+export function WireframeIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M10 2.8 16.2 6.4v7.2L10 17.2 3.8 13.6V6.4z" />
+      <path d="M3.8 6.4 10 10l6.2-3.6" />
+      <path d="M10 10v7.2" />
+      <path d="M3.8 13.6 10 10" strokeDasharray="1.2 2" />
+    </Icon>
+  );
+}
+
+export function SmoothShadeIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <circle cx="10" cy="10" r="6.8" />
+      <path d="M10 3.2a6.8 6.8 0 0 1 0 13.6 4.6 6.8 0 0 0 0-13.6z" fill="currentColor" fillOpacity={0.35} />
+    </Icon>
+  );
+}
+
+export function HelpIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <circle cx="10" cy="10" r="7" />
+      <path d="M7.9 8.1a2.2 2.2 0 1 1 3.3 1.9c-.8.5-1.2.9-1.2 1.8" />
+      <path d="M10 14.1v.1" />
+    </Icon>
+  );
+}
+
 export function FileIcon(props: IconProps) {
   return (
     <Icon {...props}>

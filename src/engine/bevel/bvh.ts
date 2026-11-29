@@ -50,7 +50,11 @@ export function buildBvh(mesh: MeshData): TriangleBvh {
   const order = new Uint32Array(triCount);
   for (let t = 0; t < triCount; t++) order[t] = t;
 
-  const maxNodes = Math.max(1, 2 * Math.ceil(triCount / LEAF) + 1);
+  // A median split of five triangles leaves two and three, so leaves hold as few as
+  // two: up to triCount / 2 leaves, 2 · leaves − 1 nodes. (Sized for full leaves
+  // the arrays were too short on most meshes, and a typed array drops what is
+  // written past its end: the nodes there had no bounds and rays missed their triangles.)
+  const maxNodes = Math.max(1, 2 * triCount);
   const bounds = new Float64Array(maxNodes * 6);
   const first = new Int32Array(maxNodes);
   const count = new Int32Array(maxNodes);
@@ -157,7 +161,8 @@ function nthElement(
 
 /**
  * Distance to the first triangle hit along the ray, or `Infinity`. Triangles
- * in `skip` are ignored (the faces the ray starts on).
+ * in `skip` are ignored (the faces the ray starts on). `hitOut`, when given,
+ * receives the index of the triangle that was hit.
  */
 export function raycast(
   bvh: TriangleBvh,
@@ -169,12 +174,14 @@ export function raycast(
   dz: number,
   tMax: number,
   skip?: ReadonlySet<number>,
+  hitOut?: { tri: number },
 ): number {
   const { bounds, first, count, order, positions: p, indices: idx } = bvh;
   const ix = dx !== 0 ? 1 / dx : Infinity;
   const iy = dy !== 0 ? 1 / dy : Infinity;
   const iz = dz !== 0 ? 1 / dz : Infinity;
   let best = tMax;
+  let bestTri = -1;
   const stack: number[] = [0];
   while (stack.length > 0) {
     const node = stack.pop()!;
@@ -248,8 +255,12 @@ export function raycast(
       const v = (dx * qx + dy * qy + dz * qz) * inv;
       if (v < 0 || u + v > 1) continue;
       const hit = (e2x * qx + e2y * qy + e2z * qz) * inv;
-      if (hit > 1e-9 && hit < best) best = hit;
+      if (hit > 1e-9 && hit < best) {
+        best = hit;
+        bestTri = t;
+      }
     }
   }
+  if (hitOut) hitOut.tri = bestTri;
   return best;
 }

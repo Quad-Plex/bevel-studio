@@ -42,6 +42,18 @@
  * of K. It works for any number of faces, so irregular corners (a near-flat
  * crease, a split face) still get a round blend. Concave corners use the
  * mirrored construction and are added.
+ *
+ * The blend owns only the corner. Each edge sweep ends on the plane through the
+ * ball centre perpendicular to its edge, which is where the ball leaves the
+ * edge's cylinder, and the blend is cut to the cell on the node's side of those
+ * planes (`blendFrame`), so a sweep and a blend never overlap.
+ *
+ * Wrap
+ * ----
+ * Two beveled rims that meet over an inside edge nobody selected: the ball does
+ * not stop at a mitre, it goes round that edge on a circle of radius r. The
+ * cutter is the first rim's section revolved about the edge's axis until it is
+ * the second rim's section (`buildWrap`), a quarter of a horn torus.
  */
 import type { Manifold, ManifoldToplevel } from 'manifold-3d';
 import type { Vec3 } from '../types';
@@ -49,6 +61,16 @@ import type { Vec3 } from '../types';
 export interface RawSolid {
   positions: Float32Array;
   indices: Uint32Array;
+}
+
+/**
+ * Where a sweep meets a corner blend the section must be the blend's circle, so
+ * the profile eases back to circular there: it is 0.5 at distance `at` from the
+ * end and reaches the sweep's own profile `length` further along.
+ */
+export interface Ease {
+  at: number;
+  length: number;
 }
 
 export interface SweepSpec {
@@ -72,6 +94,11 @@ export interface SweepSpec {
   band: number;
   /** pulls the arc in by this many mm (retry only) */
   inset: number;
+  /** angle (rad) at which the band's feet lean along the faces; 0 = straight out (see `section`) */
+  lead?: number;
+  /** profile eases to circular next to a corner blend at the A / B end */
+  easeA?: Ease;
+  easeB?: Ease;
 }
 
 // --- vector helpers ---------------------------------------------------------
@@ -133,25 +160,49 @@ export function footprintFactor(n1: Vec3, n2: Vec3): number {
  * band foot on face 1, the arc from face 1 to face 2, band foot on face 2.
  * Star-shaped from point 0, so caps can be fans.
  */
-function section(
+export function section(
   rho: number,
   frame: SectionFrame,
   segments: number,
   profile: number,
   inset: number,
   band: number,
+  lead = 0,
 ): number[] {
   const { cosHalf: ch, sinHalf: sh } = frame;
   const h = band * rho + Math.min(1e-3, 0.05 * rho);
   const out: number[] = [-h / ch, 0];
   const arc = arcPoints(rho, frame, segments, profile, inset);
-  // band foot on face 1: arc start pushed out along −m1 = −(ch, sh)
-  out.push(arc[0] - h * ch, arc[1] - h * sh);
-  out.push(...arc);
   const last = arc.length - 2;
-  out.push(arc[last] - h * ch, arc[last + 1] + h * sh);
+  if (lead <= 0) {
+    // band feet straight out from the tangent points: −m1 = −(ch, sh), −m2 = (−ch, sh)
+    out.push(arc[0] - h * ch, arc[1] - h * sh);
+    out.push(...arc);
+    out.push(arc[last] - h * ch, arc[last + 1] + h * sh);
+    return out;
+  }
+  // Band feet that lean along the face. Straight out from the tangent point the
+  // band ends in a wall, and where the surface a little way on is a hair above
+  // the face's plane (the next facet of a curve that bends the other way) that
+  // wall stands out of it as a ledge, a dark hairline along the whole bevel. A
+  // foot that leaves along the face, tilted `lead` away from the material, rises
+  // faster than such a facet: the cut ends in a point on the surface and the
+  // bevel meets it in a crease no steeper than its own facets, no step.
+  const along = Math.cos(lead);
+  const out1 = Math.sin(lead);
+  const reach = Math.min(h, LEAD_RISE * rho) / out1;
+  // face 1: tangent away from the edge (sh, −ch), outward normal (−ch, −sh)
+  out.push(arc[0] + reach * (along * sh - out1 * ch), arc[1] + reach * (-along * ch - out1 * sh));
+  out.push(...arc);
+  // face 2: tangent (sh, ch), outward normal (−ch, sh)
+  out.push(arc[last] + reach * (along * sh - out1 * ch), arc[last + 1] + reach * (along * ch + out1 * sh));
   return out;
 }
+
+/** How far the leaning feet of a section rise above the face, as a fraction of the radius. */
+const LEAD_RISE = 0.06;
+/** How far toward the sharp corner the boxiest profile (1) moves the arc. */
+const BOXY = 0.7;
 
 /** The fillet curve from face 1 to face 2 as (x, y) pairs in the frame. */
 export function arcPoints(
@@ -161,7 +212,7 @@ export function arcPoints(
   profile: number,
   inset: number,
 ): number[] {
-  const { cosHalf: ch, sinHalf: sh, half } = frame;
+  const { cosHalf: ch, sinHalf: sh } = frame;
   const R = Math.max(rho - inset, rho * 0.3);
   const cx = rho / ch;
   const arc: number[] = [];
@@ -169,9 +220,20 @@ export function arcPoints(
   const yTan = R * sh;
   for (let j = 0; j <= segments; j++) {
     const f = j / segments;
-    const alpha = half - 2 * half * f;
-    let x = cx - R * Math.cos(alpha);
-    let y = -R * Math.sin(alpha);
+    // The circle's points are spaced like the great circle of the blend's sphere,
+    // which is bent from a quarter circle onto the two face normals: the point at
+    // fraction f lies in direction a·cos(90° f) + b·sin(90° f), a and b being the
+    // directions from the centre to the two tangent points. At 90° that is an even
+    // angular spacing; on any other dihedral an even spacing left the sweep's
+    // vertices up to 0.07 R from the blend's, and the two met in slivers.
+    const phi = (Math.PI / 2) * f;
+    const ca = Math.cos(phi);
+    const sa = Math.sin(phi);
+    const ux = -ch * (ca + sa);
+    const uy = sh * (sa - ca);
+    const ul = Math.hypot(ux, uy);
+    let x = cx + (R * ux) / ul;
+    let y = (R * uy) / ul;
     if (profile !== 0.5) {
       const chordX = xTan;
       const chordY = -yTan + 2 * yTan * f;
@@ -180,9 +242,17 @@ export function arcPoints(
         x = chordX + (x - chordX) * t;
         y = chordY + (y - chordY) * t;
       } else {
-        const t = (profile - 0.5) / 0.5;
-        x += (x - chordX) * t;
-        y += (y - chordY) * t;
+        // Boxy: part of the way from the circle to the sharp corner (tangent
+        // point, edge, tangent point), along the ray from the circle's centre.
+        // Pushing the point away from the chord instead would carry the arc out
+        // of the wedge on acute edges and fold the section over itself.
+        const t = BOXY * ((profile - 0.5) / 0.5);
+        const side = y < 0 ? -1 : 1;
+        const u = cx / ((y * xTan) / (side * yTan) - (x - cx));
+        const kx = cx + u * (x - cx);
+        const ky = u * y;
+        x += (kx - x) * t;
+        y += (ky - y) * t;
       }
     }
     arc.push(x, y);
@@ -232,7 +302,31 @@ function edgeRings(spec: SweepSpec, joinA: boolean, joinB: boolean): { rings: Ri
     return base * fade;
   };
 
-  const ts = [-extendA, 0, taperA, L - taperB, L, L + extendB].sort((x, y) => x - y);
+  const easing = Math.abs(spec.profile - 0.5) > 1e-6;
+  const easeAt: number[] = [];
+  const easeFrom = (ease: Ease | undefined, fromA: boolean) => {
+    if (!easing || !ease || !(ease.length > 1e-6)) return;
+    for (const f of [0, 1]) {
+      const d = ease.at + ease.length * f;
+      easeAt.push(fromA ? d : L - d);
+    }
+  };
+  easeFrom(spec.easeA, true);
+  easeFrom(spec.easeB, false);
+  const profileAt = (t: number): number => {
+    let w = 1;
+    for (const [ease, d] of [
+      [spec.easeA, t],
+      [spec.easeB, L - t],
+    ] as const) {
+      if (!easing || !ease || !(ease.length > 1e-6)) continue;
+      const x = clamp((d - ease.at) / ease.length, 0, 1);
+      w = Math.min(w, x);
+    }
+    return 0.5 + (spec.profile - 0.5) * w;
+  };
+
+  const ts = [-extendA, 0, taperA, L - taperB, L, L + extendB, ...easeAt.filter((t) => t > 0 && t < L)].sort((x, y) => x - y);
   const stations: number[] = [];
   for (const t of ts) {
     if (stations.length === 0 || t - stations[stations.length - 1] > 1e-7) stations.push(t);
@@ -248,7 +342,7 @@ function edgeRings(spec: SweepSpec, joinA: boolean, joinB: boolean): { rings: Ri
       rings.push(o);
       continue;
     }
-    const pts = section(r, frame, segments, spec.profile, spec.inset, spec.band);
+    const pts = section(r, frame, segments, profileAt(t), spec.inset, spec.band, spec.lead);
     const ring: Vec3[] = new Array(M);
     for (let k = 0; k < M; k++) {
       const x = pts[k * 2];
@@ -274,11 +368,11 @@ const isFull = (ring: Ring): ring is Vec3[] => Array.isArray(ring[0]);
  * and averaged, so the chain is one seamless solid instead of a row of
  * separately trimmed pieces.
  */
-export function buildChainSweep(specs: SweepSpec[]): RawSolid | null {
-  if (specs.length === 0) return null;
+export function buildChainSweep(specs: SweepSpec[], closed = false): RawSolid | null {
+  if (specs.length < (closed ? 3 : 1)) return null;
   const parts: { rings: Ring[]; d: Vec3 }[] = [];
   for (let i = 0; i < specs.length; i++) {
-    const part = edgeRings(specs[i], i > 0, i < specs.length - 1);
+    const part = edgeRings(specs[i], closed || i > 0, closed || i < specs.length - 1);
     if (!part) return null;
     parts.push(part);
   }
@@ -311,9 +405,34 @@ export function buildChainSweep(specs: SweepSpec[]): RawSolid | null {
   }
   if (!rings.some(isFull)) return null;
 
+  if (closed) {
+    // the last section meets the first on the miter plane of the closing joint
+    const prev = rings.pop()!;
+    const next = rings[0];
+    if (!isFull(prev) || !isFull(next) || prev.length !== next.length) return null;
+    const joint = specs[0].a;
+    const d0 = parts[parts.length - 1].d;
+    const d1 = parts[0].d;
+    const nb = unit(add(d0, d1));
+    const c0 = dot(d0, nb);
+    const c1 = dot(d1, nb);
+    if (c0 < 0.3 || c1 < 0.3) return null;
+    rings[0] = prev.map((p0, k) => {
+      const q0 = add(p0, mul(d0, dot(sub(joint, p0), nb) / c0));
+      const q1 = add(next[k], mul(d1, dot(sub(joint, next[k]), nb) / c1));
+      return mul(add(q0, q1), 0.5);
+    });
+    rings.push(rings[0]); // the same ring again: the loft closes on itself
+  }
+
   const verts: number[] = [];
   const ids: (number[] | number)[] = [];
-  for (const ring of rings) {
+  for (let ri = 0; ri < rings.length; ri++) {
+    const ring = rings[ri];
+    if (closed && ri === rings.length - 1) {
+      ids.push(ids[0]); // share the first ring's vertices
+      continue;
+    }
     if (isFull(ring)) {
       const list: number[] = [];
       for (const p of ring) {
@@ -348,12 +467,344 @@ export function buildChainSweep(specs: SweepSpec[]): RawSolid | null {
   }
   const first = ids[0];
   const last = ids[ids.length - 1];
-  if (typeof first !== 'number') {
+  if (!closed && typeof first !== 'number') {
     for (let k = 1; k < M - 1; k++) tris.push(first[0], first[k], first[k + 1]);
   }
-  if (typeof last !== 'number') {
+  if (!closed && typeof last !== 'number') {
     for (let k = 1; k < M - 1; k++) tris.push(last[0], last[k + 1], last[k]);
   }
+
+  const solid: RawSolid = { positions: new Float32Array(verts), indices: new Uint32Array(tris) };
+  orientOutward(solid);
+  return solid;
+}
+
+// --- rim around a fillet ------------------------------------------------------
+
+/**
+ * A rolling ball rounding the edge a fillet leaves on a face (the cap) it runs
+ * out through, on the cap's side of the part.
+ *
+ * Where the fillet leaves the cap at a slant, the rim is not a sweep along the
+ * edge: the ball is tangent to the cap and to the fillet's surface, but it touches
+ * that surface a good way from the edge, beyond the facet the edge is on (a ball in
+ * a wedge of 45° touches both faces 2.4 radii from its corner). A section that
+ * follows the plane of that one facet runs on past it, below the floor beside the
+ * fillet, and digs a trench there.
+ *
+ * What is cut away is simple though. The fillet is a ruled surface, all its sections
+ * the same along `dIn`; the ball's centre goes along the surface's offset (shifted
+ * into the part by the radius, with a circle of the radius round each vertex of the
+ * profile) on the plane `radius` under the cap. The rim removes whatever is of the
+ * part, between the cap and the surface, on the edge's side of two surfaces: the
+ * one the ball's radii to the cap sweep (the centre's path drawn out along the cap's
+ * normal) and the one its radii to the fillet sweep, and outside the ball. The
+ * surface itself does not come into it: the base is there and the cutter is
+ * subtracted from it. The first part is a union, one convex piece per step of the
+ * ball's path, each a block cut by planes (and overlapping the next a hair, so no
+ * membrane of the part is left between them); the ball is one loft of its sections
+ * along the path (a union of hulls), subtracted once.
+ */
+export interface CanalSpec {
+  /** unit normal of the cap, pointing out of the part */
+  capNormal: Vec3;
+  /** capNormal · x = capD on the cap */
+  capD: number;
+  /** unit direction the fillet runs, into the part */
+  dIn: Vec3;
+  /** the fillet's profile in a plane perpendicular to dIn: a point far up the wall, the arc, a point far along the floor */
+  profile: Vec3[];
+  /** a point on the air side of every piece of the profile (the fillet's ball centre) */
+  air: Vec3;
+  radius: number;
+  /** points on the cap where the rims on either side end (the arc's ends) */
+  start: Vec3;
+  end: Vec3;
+  segments: number;
+  profileShape: number;
+  band: number;
+  inset: number;
+}
+
+/** One step of the rim: planes keeping {n·x ≤ c} of a block. */
+export interface CanalPiece {
+  planes: { n: Vec3; c: number }[];
+  centre: Vec3;
+  /** the block is a cube this many across, round `centre` */
+  size: number;
+}
+
+const unitOrNull = (a: Vec3): Vec3 | null => {
+  const l = len(a);
+  return l > 1e-12 ? [a[0] / l, a[1] / l, a[2] / l] : null;
+};
+
+interface CanalStation {
+  c: Vec3;
+  t: Vec3;
+  r: Vec3;
+}
+
+export function canalCutter(spec: CanalSpec): { pieces: CanalPiece[]; ball: Vec3[][] } | null {
+  const { capNormal: cn, capD, dIn, profile, air, radius: rho } = spec;
+  const m = profile.length;
+  if (m < 4 || !(rho > 1e-9)) return null;
+  const cnd = dot(cn, dIn);
+  if (!(cnd < -0.05)) return null;
+  const yIn = (x: Vec3): number => capD - dot(cn, x);
+
+  // the pieces of the profile and their normals (pointing to the air)
+  const nrm: Vec3[] = [];
+  const dirs: Vec3[] = [];
+  for (let p = 0; p < m - 1; p++) {
+    const d = unitOrNull(sub(profile[p + 1], profile[p]));
+    if (!d) return null;
+    let n = unitOrNull(cross(dIn, d));
+    if (!n) return null;
+    if (dot(n, sub(air, profile[p])) < 0) n = mul(n, -1);
+    dirs.push(d);
+    nrm.push(n);
+  }
+  const sgn = Math.sign(dot(cross(dIn, nrm[0]), dirs[0])) || 1;
+  const lift = (o: Vec3): Vec3 => add(o, mul(dIn, (yIn(o) - rho) / cnd));
+  const station = (nn: Vec3, v: Vec3): CanalStation | null => {
+    const tau = mul(cross(dIn, nn), sgn);
+    const t = unitOrNull(sub(tau, mul(dIn, dot(cn, tau) / cnd)));
+    if (!t) return null;
+    return { c: lift(sub(v, mul(nn, rho))), t, r: nn };
+  };
+
+  // the ball's path: a circle of the radius round each vertex of the profile, and straight between
+  const stations: CanalStation[] = [];
+  const maxTurn = (6 * Math.PI) / 180;
+  for (let v = 1; v <= m - 2; v++) {
+    const nIn = nrm[v - 1];
+    const nOut = nrm[v];
+    const phi = Math.acos(clamp(dot(nIn, nOut), -1, 1));
+    const steps = Math.max(1, Math.ceil(phi / maxTurn));
+    for (let s = 0; s <= steps; s++) {
+      const f = s / steps;
+      let nn: Vec3 = nIn;
+      if (phi > 1e-6) {
+        const a = Math.sin((1 - f) * phi) / Math.sin(phi);
+        const b = Math.sin(f * phi) / Math.sin(phi);
+        nn = unit(add(mul(nIn, a), mul(nOut, b)));
+      }
+      const st = station(nn, profile[v]);
+      if (!st) return null;
+      stations.push(st);
+    }
+  }
+  // end stations: on the straight stretches of the path, in the planes the rims end in
+  {
+    const first = stations[0];
+    const lam0 = dot(sub(spec.start, first.c), first.t);
+    if (lam0 > 0.5 * rho) return null;
+    if (Math.abs(lam0) > 1e-9) stations.unshift({ ...first, c: add(first.c, mul(first.t, lam0)) });
+    const last = stations[stations.length - 1];
+    const lam1 = dot(sub(spec.end, last.c), last.t);
+    if (lam1 < -0.5 * rho) return null;
+    if (Math.abs(lam1) > 1e-9) stations.push({ ...last, c: add(last.c, mul(last.t, lam1)) });
+  }
+  // the stations must go forward
+  for (let i = 0; i + 1 < stations.length; i++) {
+    if (!(dot(sub(stations[i + 1].c, stations[i].c), stations[i].t) > 1e-9)) {
+      stations.splice(i + 1, 1);
+      i--;
+    }
+  }
+  if (stations.length < 2) return null;
+
+  const nudge = 0.03 * rho;
+  const segments = Math.max(1, Math.round(spec.segments));
+  interface Section {
+    c: Vec3;
+    t: Vec3;
+    r: Vec3;
+    ex: Vec3;
+    /** the ball's arc and the corner of its sector, all pushed a hair past the radii */
+    ring: Vec3[];
+  }
+  const sections: Section[] = [];
+  for (const st of stations) {
+    const frame = sectionFrame(cn, st.r, st.t, false);
+    if (!frame) return null;
+    const o = sub(st.c, mul(frame.ex, rho / frame.cosHalf));
+    const arc = arcPoints(rho, frame, segments, spec.profileShape, spec.inset);
+    const pts: Vec3[] = [];
+    for (let j = 0; j < arc.length; j += 2) pts.push(add(o, add(mul(frame.ex, arc[j]), mul(frame.ey, arc[j + 1]))));
+    // away from the edge's side of the radii: past them, into the half of the ball that stays
+    const away = (radial: Vec3): Vec3 | null => {
+      const v = unitOrNull(cross(st.t, radial));
+      if (!v) return null;
+      return dot(v, frame.ex) < 0 ? mul(v, -1) : v;
+    };
+    const v1 = away(cn);
+    const v2 = away(st.r);
+    if (!v1 || !v2) return null;
+    const ring: Vec3[] = [
+      add(pts[0], mul(v1, nudge)),
+      ...pts,
+      add(pts[pts.length - 1], mul(v2, nudge)),
+      add(st.c, add(mul(v1, nudge), mul(v2, nudge))),
+    ];
+    sections.push({ c: st.c, t: st.t, r: st.r, ex: frame.ex, ring });
+  }
+
+  // the pieces that are cut away
+  const reach = 4 * rho;
+  const overlap = Math.max(0.01 * rho, 0.006);
+  const pieces: CanalPiece[] = [];
+  for (let i = 0; i + 1 < sections.length; i++) {
+    const a = sections[i];
+    const b = sections[i + 1];
+    const chord = sub(b.c, a.c);
+    const ex = unitOrNull(add(a.ex, b.ex));
+    const rAvg = unitOrNull(add(a.r, b.r));
+    if (!ex || !rAvg) return null;
+    // the planes of the two radii's surfaces, on the edge's side
+    let n1 = unitOrNull(cross(chord, cn));
+    let n2 = unitOrNull(cross(chord, rAvg));
+    if (!n1 || !n2) return null;
+    if (dot(n1, ex) < 0) n1 = mul(n1, -1);
+    if (dot(n2, ex) < 0) n2 = mul(n2, -1);
+    const mid = mul(add(a.c, b.c), 0.5);
+    const away = mul(ex, -1);
+    pieces.push({
+      planes: [
+        // the cap, and a hair beyond it
+        { n: cn, c: capD + spec.band * rho + Math.min(1e-3, 0.05 * rho) },
+        { n: n1, c: dot(n1, a.c) },
+        { n: n2, c: dot(n2, a.c) },
+        // the steps overlap a hair: trimmed to exactly the same plane they leave a membrane of the part between them
+        { n: mul(a.t, -1), c: -dot(a.t, a.c) + overlap },
+        { n: b.t, c: dot(b.t, b.c) + overlap },
+        // not far from the ball, and no further past the surface it touches than the fillet's own height:
+        // the cone the two radii span goes on across the groove otherwise, to the walls on its far side
+        { n: away, c: dot(away, mid) + reach },
+        { n: rAvg, c: dot(rAvg, mid) + rho + 2 * rho },
+      ],
+      centre: mid,
+      size: 2 * reach + 2 * len(chord),
+    });
+  }
+
+  // the ball: the hull of each two neighbouring sections, a little beyond both (a loft of the sections
+  // folds over itself on the inside of the path where it turns as tightly as the ball is big, the
+  // circle round a vertex of the profile does; the hulls overlap and are united)
+  const ball: Vec3[][] = [];
+  for (let i = 0; i + 1 < sections.length; i++) {
+    const a = sections[i];
+    const b = sections[i + 1];
+    ball.push([
+      ...a.ring.map((q) => sub(q, mul(a.t, 2 * overlap))),
+      ...a.ring,
+      ...b.ring,
+      ...b.ring.map((q) => add(q, mul(b.t, 2 * overlap))),
+    ]);
+  }
+  return { pieces, ball };
+}
+
+/**
+ * The cross-section of a sweep at its A end: the ring of points the sweep
+ * itself would start from. Used to start and end a wrap on exactly the section
+ * of the two rims it joins.
+ */
+export function sectionRing(spec: SweepSpec): Vec3[] | null {
+  const ab = sub(spec.b, spec.a);
+  if (!(len(ab) > 1e-6)) return null;
+  const d = unit(ab);
+  const frame = sectionFrame(spec.n1, spec.n2, d, spec.concave);
+  if (!frame) return null;
+  const r = Math.max(0, spec.radiusA);
+  if (r <= 1e-7) return null;
+  const segments = Math.max(1, Math.round(spec.segments));
+  const pts = section(r, frame, segments, spec.profile, spec.inset, spec.band, spec.lead);
+  const M = segments + 4;
+  const ring: Vec3[] = new Array(M);
+  for (let k = 0; k < M; k++) {
+    const x = pts[k * 2];
+    const y = pts[k * 2 + 1];
+    ring[k] = [
+      spec.a[0] + frame.ex[0] * x + frame.ey[0] * y,
+      spec.a[1] + frame.ex[1] * x + frame.ey[1] * y,
+      spec.a[2] + frame.ex[2] * x + frame.ey[2] * y,
+    ];
+  }
+  return ring;
+}
+
+/** Rotate `p` about the line through `pivot` along unit `axis` by `angle` (Rodrigues). */
+function rotateAbout(p: Vec3, pivot: Vec3, axis: Vec3, angle: number): Vec3 {
+  const v = sub(p, pivot);
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  const k = cross(axis, v);
+  const kd = dot(axis, v) * (1 - c);
+  return [
+    pivot[0] + v[0] * c + k[0] * s + axis[0] * kd,
+    pivot[1] + v[1] * c + k[1] * s + axis[1] * kd,
+    pivot[2] + v[2] * c + k[2] * s + axis[2] * kd,
+  ];
+}
+
+/**
+ * The cutter that carries a bevel around a reflex corner: `start` revolved about
+ * the axis through `pivot` until it becomes `end`. Where two beveled rims meet
+ * over an unbeveled inside edge the rolling ball does not stop at a mitre, it
+ * follows a circle around that edge, so the rim's footprint turns the corner as
+ * a quarter disc and the surface is a horn torus (tangent to both rims). The
+ * first and last rings are the rims' own sections, so the wrap joins them
+ * without a step.
+ */
+export function buildWrap(
+  start: Vec3[],
+  end: Vec3[],
+  pivot: Vec3,
+  axis: Vec3,
+  angle: number,
+  steps: number,
+): RawSolid | null {
+  const M = start.length;
+  if (M < 3 || end.length !== M || steps < 1) return null;
+  const rings: Vec3[][] = [start];
+  for (let i = 1; i < steps; i++) {
+    // Rims with the same dihedral have congruent sections, and `start` turned by
+    // a fraction of the angle is `end` turned back by the rest. When the
+    // dihedrals differ (a chamfer against a square edge) the two sections are
+    // not the same shape, and the rings change from one to the other along the way.
+    const t = i / steps;
+    const a = start.map((p) => rotateAbout(p, pivot, axis, angle * t));
+    const b = end.map((p) => rotateAbout(p, pivot, axis, -angle * (1 - t)));
+    rings.push(a.map((p, k) => add(mul(p, 1 - t), mul(b[k], t))));
+  }
+  rings.push(end);
+
+  const verts: number[] = [];
+  const ids: number[][] = [];
+  for (const ring of rings) {
+    const list: number[] = [];
+    for (const p of ring) {
+      list.push(verts.length / 3);
+      verts.push(p[0], p[1], p[2]);
+    }
+    ids.push(list);
+  }
+  const tris: number[] = [];
+  for (let i = 0; i < ids.length - 1; i++) {
+    const A = ids[i];
+    const B = ids[i + 1];
+    for (let k = 0; k < M; k++) {
+      const k2 = (k + 1) % M;
+      tris.push(A[k], B[k], B[k2]);
+      tris.push(A[k], B[k2], A[k2]);
+    }
+  }
+  const first = ids[0];
+  const last = ids[ids.length - 1];
+  for (let k = 1; k < M - 1; k++) tris.push(first[0], first[k], first[k + 1]);
+  for (let k = 1; k < M - 1; k++) tris.push(last[0], last[k + 1], last[k]);
 
   const solid: RawSolid = { positions: new Float32Array(verts), indices: new Uint32Array(tris) };
   orientOutward(solid);
@@ -421,6 +872,69 @@ export interface BlendResult {
 }
 
 /**
+ * Where the rolling ball sits in a corner: `apex` is the ball centre that
+ * touches every face, `edges` are the unit directions in which the centres of
+ * the edge fillets run away from it (one per beveled edge at the corner, along
+ * the edge itself). The sphere of the blend meets each edge's cylinder in the
+ * plane through `apex` perpendicular to that direction, so that plane is where
+ * a sweep ends and the blend begins.
+ */
+export interface BlendFrame {
+  apex: Vec3;
+  edges: Vec3[];
+}
+
+export function blendFrame(
+  planes: Plane[],
+  p: Vec3,
+  radius: number,
+  concave: boolean,
+): BlendFrame | null {
+  if (planes.length < 3 || !(radius > 1e-6)) return null;
+  const sign = concave ? -1 : 1;
+  const inner: Plane[] = planes.map((plane) => ({
+    n: mul(plane.n, sign),
+    d: sign * plane.d - radius,
+  }));
+  // The apex of a sharp spike lies r / sin(half the tip angle) from the corner,
+  // so the search box grows until it holds it with room to spare.
+  let apex: Vec3 | null = null;
+  for (let H = 12 * radius; H <= 800 * radius && !apex; H *= 4) {
+    let best = Infinity;
+    let nearest: Vec3 | null = null;
+    for (const v of polytopeVertices(inner, p, H)) {
+      const distance = len(sub(v, p));
+      if (distance < best) {
+        best = distance;
+        nearest = v;
+      }
+    }
+    if (nearest && best < H * 0.5) apex = nearest;
+  }
+  if (!apex) return null;
+
+  const tol = 1e-5 * Math.max(1, radius);
+  const active = inner.filter((plane) => Math.abs(dot(plane.n, apex!) - plane.d) < tol);
+  const edges: Vec3[] = [];
+  for (let i = 0; i < active.length; i++) {
+    for (let j = i + 1; j < active.length; j++) {
+      const axis = cross(active[i].n, active[j].n);
+      const l = len(axis);
+      if (l < 1e-6) continue;
+      const along = mul(axis, 1 / l);
+      for (const candidate of [along, mul(along, -1)]) {
+        // a direction that stays inside K: no active plane faces it
+        if (active.every((plane) => dot(plane.n, candidate) <= 1e-6)) {
+          if (!edges.some((e) => dot(e, candidate) > 1 - 1e-6)) edges.push(candidate);
+          break;
+        }
+      }
+    }
+  }
+  return { apex, edges };
+}
+
+/**
  * Rolling-ball blend of a corner formed by `planes` (≥ 3, spanning 3-D) near
  * point `p`. Convex corners return material to subtract; concave corners
  * return material to add.
@@ -433,31 +947,39 @@ export function buildVertexBlend(
   concave: boolean,
   sphereSegments: number,
   inset = 0,
+  band = 0,
 ): BlendResult | null {
   if (planes.length < 3 || !(radius > 1e-6)) return null;
   const r = radius;
-  const eps = Math.min(1e-3, 0.02 * r);
+  // How far the cutter reaches past each face plane. The sweeps reach a band
+  // (a fraction of the radius) past their faces; the blend has to reach as far,
+  // or on a slightly faceted wall the triangles that rise above its plane are
+  // left standing as flaps where the blend meets the sweeps.
+  const eps = Math.max(Math.min(1e-3, 0.02 * r), band * r);
   const margin = 0.05 * r;
   const sign = concave ? -1 : 1; // flip planes so the corner is always "convex"
   const flipped: Plane[] = planes.map((plane) => ({ n: mul(plane.n, sign), d: sign * plane.d }));
 
   // K: ball centres. Its vertices are enumerated directly (a handful of
   // planes), which is far cheaper than trimming a Manifold cube.
-  const H = 12 * r;
-  const kFar = polytopeVertices(
-    flipped.map((plane) => ({ n: plane.n, d: plane.d - r })),
-    p,
-    H,
-  );
-  if (kFar.length === 0) return null;
+  const centres = flipped.map((plane) => ({ n: plane.n, d: plane.d - r }));
   let apexDistance = Infinity;
-  for (const v of kFar) apexDistance = Math.min(apexDistance, len(sub(v, p)));
-  // Only the bounding cube produced vertices: the cone is not pointed near p.
-  if (!(apexDistance < H * 0.5)) return null;
+  let pointed = false;
+  for (let H = 12 * r; H <= 800 * r && !pointed; H *= 4) {
+    apexDistance = Infinity;
+    for (const v of polytopeVertices(centres, p, H)) apexDistance = Math.min(apexDistance, len(sub(v, p)));
+    // Only the bounding cube produced vertices: the cone is not pointed near p
+    // (or, on a sharp spike, the cube is still too small to hold the apex).
+    pointed = apexDistance < H * 0.5;
+  }
+  if (!pointed) return null;
 
   // Every region point within r of K has its nearest centre inside
   // ball(p, reach + r), so K clipped to that cube gives the exact K ⊕ B there.
-  const reach = apexDistance + 2.5 * r;
+  // On an acute corner the ball centre lies farther from the node than r, so
+  // the reach scales with where it actually is.
+  const frame = blendFrame(planes, p, radius, concave);
+  const reach = frame ? 3 * (apexDistance + r) : apexDistance + 2.5 * r;
   const kv = polytopeVertices(
     flipped.map((plane) => ({ n: plane.n, d: plane.d - r })),
     p,
@@ -466,8 +988,15 @@ export function buildVertexBlend(
   if (kv.length === 0) return null;
 
   const R = Math.max(r - inset, r * 0.5);
-  const segs = Math.max(12, Math.min(32, Math.round(sphereSegments)));
-  const sv = spherePoints(wasm, R, segs);
+  const segs = Math.max(12, Math.min(48, Math.round(sphereSegments)));
+  // The sphere's facets are laid out along its coordinate planes. Each edge
+  // sweep lays its arc out along the plane of its two faces, so the sphere is
+  // bent until its axes are the corner's face normals. Then the great circle the
+  // blend shares with a sweep has its vertices where the sweep's arc has them
+  // (for any dihedral, not only 90°), and the two surfaces meet vertex to vertex
+  // instead of interleaving: unbent, a model that is not axis-aligned got
+  // hundreds of sliver triangles at every corner.
+  const sv = alignToFaces(spherePoints(wasm, R, segs), flipped);
   const points: Vec3[] = [];
   for (const v of kv) {
     for (const s of sv) points.push([v[0] + s[0], v[1] + s[1], v[2] + s[2]]);
@@ -475,16 +1004,66 @@ export function buildVertexBlend(
   if (points.length < 4) return null;
   const kb = wasm.Manifold.hull(points);
 
-  // Region within reach of every face: slabs ∩ cube, again by enumeration.
-  const slabs: Plane[] = [];
-  for (const plane of flipped) {
-    slabs.push({ n: plane.n, d: plane.d + eps });
-    slabs.push({ n: mul(plane.n, -1), d: -(plane.d - r - margin) });
+  // The region the blend may cut. It owns only the corner: the cell on the
+  // node's side of the plane where each edge sweep takes over (without that it
+  // carried ~2.5 radii of edge strip that overlapped the sweeps, and two
+  // near-identical polygon surfaces on top of each other left slivers along the
+  // whole strip). The cell is bounded by the faces (a band past each) and those
+  // planes, so nothing else limits its depth. A depth slab of r + margin below
+  // every face used to, and on a corner sharper than 90° the sweeps take over
+  // farther from the node than that, so a strip of wall between the two was
+  // left uncut, as a pillar beside the blend.
+  const cell: Plane[] = flipped.map((plane) => ({ n: plane.n, d: plane.d + eps }));
+  if (frame) {
+    for (const e of frame.edges) cell.push({ n: e, d: dot(e, frame.apex) });
+  } else {
+    for (const plane of flipped) {
+      cell.push({ n: mul(plane.n, -1), d: -(plane.d - r - margin) });
+    }
   }
-  const rv = polytopeVertices(slabs, p, reach);
+  const rv = polytopeVertices(cell, p, reach);
   if (rv.length < 4) return null;
-  const region = wasm.Manifold.hull(rv);
-  return { solid: region.subtract(kb), apexDistance };
+  const cellHull = wasm.Manifold.hull(rv);
+  const solid = cellHull.subtract(kb);
+  // the result holds its operands; the handles can go now
+  cellHull.delete();
+  kb.delete();
+  return { solid, apexDistance };
+}
+
+/**
+ * Bend `points` (a sphere around the origin whose facets run along the x, y and
+ * z planes) so its three axes point along three of the corner's face normals.
+ * The coordinate planes then become the planes of the face pairs, so the great
+ * circle the blend shares with an edge sweep is the sweep's own arc circle, and
+ * because the axes go to the normals themselves (not to an orthonormal frame
+ * near them) the arc between two faces ends exactly on both tangent points even
+ * when they are not 90° apart. Returns the points unchanged when no three normals
+ * give a usable frame.
+ */
+function alignToFaces(points: Vec3[], planes: Plane[]): Vec3[] {
+  let best = 0.15; // |det| of a poor frame is small
+  let frame: [Vec3, Vec3, Vec3] | null = null;
+  for (let i = 0; i < planes.length; i++) {
+    for (let j = i + 1; j < planes.length; j++) {
+      for (let k = j + 1; k < planes.length; k++) {
+        const det = Math.abs(dot(planes[i].n, cross(planes[j].n, planes[k].n)));
+        if (det > best) {
+          best = det;
+          frame = [planes[i].n, planes[j].n, planes[k].n];
+        }
+      }
+    }
+  }
+  if (!frame) return points;
+  const [a, b, c] = frame;
+  return points.map((p) =>
+    unit([
+      a[0] * p[0] + b[0] * p[1] + c[0] * p[2],
+      a[1] * p[0] + b[1] * p[1] + c[1] * p[2],
+      a[2] * p[0] + b[2] * p[1] + c[2] * p[2],
+    ]).map((x) => x * len(p)) as Vec3,
+  );
 }
 
 const sphereCache = new Map<string, Vec3[]>();

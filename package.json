@@ -24,6 +24,7 @@
     "check": "npm run typecheck && npm test",
     "test": "vitest run",
     "acceptance": "tsx tools/acceptance.ts",
+    "stress": "tsx tools/stress.ts",
     "bench": "tsx tools/bench-1m.ts",
     "tauri": "tauri"
   },

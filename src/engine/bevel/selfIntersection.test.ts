@@ -40,4 +40,47 @@ describe('self-intersection gate', () => {
     ]);
     expect(countSelfIntersections(mesh)).toBe(0);
   });
+
+  it('does not report a speck: a crossing whose smaller triangle is under 20 µm across', () => {
+    // a 10 µm triangle standing through a big one
+    const mesh = meshOf([
+      [[0, 0, 0], [10, 0, 0], [0, 10, 0]],
+      [[2, 2, -0.005], [2.01, 2, -0.005], [2, 2, 0.005]],
+    ]);
+    expect(countSelfIntersections(mesh)).toBe(0);
+  });
+
+  it('still reports a crossing of 0.4 mm triangles that goes 0.2 mm deep', () => {
+    const mesh = meshOf([
+      [[0, 0, 0], [0.4, 0, 0], [0, 0.4, 0]],
+      [[0.1, 0.1, -0.2], [0.3, 0.1, -0.2], [0.1, 0.1, 0.2]],
+    ]);
+    expect(countSelfIntersections(mesh)).toBe(1);
+  });
+
+  it('does not report a small triangle lying within 30 µm of the plane of the other triangle', () => {
+    // 0.4 mm across, corners 27 µm on one side and 6 µm on the other (the hook's far corner)
+    const mesh = meshOf([
+      [[0, 0, 0], [5, 0, 0], [0, 5, 0]],
+      [[1, 1, -0.027], [1.3, 1, 0.006], [1, 1.3, 0.0]],
+    ]);
+    expect(countSelfIntersections(mesh)).toBe(0);
+  });
+
+  it('does not report two near-coincident sheets that share a few hundredths of a square millimetre', () => {
+    // the boolean's rounding of two surfaces a micron apart: 0.03 × 0.03 mm overlap
+    const mesh = meshOf([
+      [[0, 0, 0], [0.04, 0, 0], [0, 0.04, 0]],
+      [[0.01, 0.01, 0.0004], [0.05, 0.01, -0.0004], [0.01, 0.05, 0.0004]],
+    ]);
+    expect(countSelfIntersections(mesh)).toBe(0);
+  });
+
+  it('still reports two coplanar sheets that overlap by a visible area', () => {
+    const mesh = meshOf([
+      [[0, 0, 0], [4, 0, 0], [0, 4, 0]],
+      [[1, 1, 0.0004], [5, 1, -0.0004], [1, 5, 0.0004]],
+    ]);
+    expect(countSelfIntersections(mesh)).toBe(1);
+  });
 });

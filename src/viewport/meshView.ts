@@ -10,8 +10,8 @@ import {
   Sphere,
   Vector3,
 } from 'three';
-import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { MeshData } from '../engine/types';
+import { toCreasedNormals } from './creasedNormals';
 
 /** Matches the "smooth by angle" shading used by the bevel preview. */
 export const CREASE_ANGLE_DEGREES = 30;

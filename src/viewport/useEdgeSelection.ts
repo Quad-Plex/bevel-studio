@@ -11,8 +11,6 @@ import type { HoverMode } from './edgeView';
 import { getActiveViewport } from './registry';
 import { SurfaceIndex } from './surface';
 
-const HISTORY_LIMIT = 40;
-
 /**
  * Brush selection.
  *
@@ -26,10 +24,12 @@ const HISTORY_LIMIT = 40;
  *     a drag sweeps the ring along the stroke so fast moves skip nothing;
  *   - `[` / `]` shrink and grow the ring.
  *
- * A press that hits neither an edge nor the model falls through to the
- * orbit controls. Occlusion is tested with a ray against a BVH of the source
- * mesh, so it stays exact on curved parts (no depth band) and fast on large
- * meshes.
+ * The brush only owns the pointer while the select tool is active and Space is
+ * not held; with the orbit tool (or Space) a drag anywhere rotates the camera.
+ * In select mode a press that hits neither an edge nor the model also falls
+ * through to the orbit controls. Occlusion is tested with a ray against a BVH
+ * of the source mesh, so it stays exact on curved parts (no depth band) and
+ * fast on large meshes.
  */
 export function useEdgeSelection(
   stageRef: React.RefObject<HTMLDivElement | null>,
@@ -51,13 +51,12 @@ export function useEdgeSelection(
     lastX: number;
     lastY: number;
   } | null>(null);
-  const history = useRef<Uint8Array[]>([]);
-  const future = useRef<Uint8Array[]>([]);
 
   const edges = useApp((state) => state.edges);
   const mesh = useApp((state) => state.mesh);
   const filter = useApp((state) => state.brush.filter);
   const radius = useApp((state) => state.brush.radius);
+  const brushing = useApp((state) => state.tool === 'select' && !state.navHeld);
 
   useEffect(() => {
     surface.current.setMesh(mesh);
@@ -70,18 +69,14 @@ export function useEdgeSelection(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [edges, filter]);
 
-  useEffect(() => {
-    history.current = [];
-    future.current = [];
-  }, [edges]);
-
   // The highlight shows what the action would change, so it depends on the
-  // selection too (Clear, A, undo all change it without moving the pointer).
+  // selection too (Clear, A, undo all change it without moving the pointer),
+  // and it disappears the moment the camera takes over the pointer.
   const selected = useApp((state) => state.selected);
   useEffect(() => {
     scheduleHover();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [radius, selected]);
+  }, [radius, selected, brushing]);
 
   // Hover follows camera moves too (wheel zoom, orbit with the keyboard).
   useEffect(() => {
@@ -134,20 +129,23 @@ export function useEdgeSelection(
       }
       if (!state.selected) return;
 
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
+      const mod = event.ctrlKey || event.metaKey;
+      const key = event.key.toLowerCase();
+
+      if (mod && key === 'z') {
         event.preventDefault();
-        const stack = event.shiftKey ? future : history;
-        const target = event.shiftKey ? history : future;
-        const previous = stack.current.pop();
-        if (!previous) return;
-        target.current.push(state.selected.slice());
-        state.setSelection(previous);
+        if (event.shiftKey) state.redoSelection();
+        else state.undoSelection();
+        return;
+      }
+      if (mod && key === 'y') {
+        event.preventDefault();
+        state.redoSelection();
         return;
       }
 
-      if (event.key === 'a' || event.key === 'A') {
+      if (!mod && !event.altKey && key === 'a') {
         event.preventDefault();
-        remember(state.selected);
         state.selectCandidates(!event.shiftKey);
       }
     };
@@ -172,12 +170,6 @@ export function useEdgeSelection(
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  function remember(selected: Uint8Array) {
-    history.current.push(selected.slice());
-    if (history.current.length > HISTORY_LIMIT) history.current.shift();
-    future.current = [];
-  }
 
   /** Edges under the ring swept from (x0, y0) to (x1, y1), client pixels. */
   function brushHits(x0: number, y0: number, x1: number, y1: number, out: number[]): number[] {
@@ -245,7 +237,12 @@ export function useEdgeSelection(
       frame.current = 0;
       const controller = getActiveViewport();
       const state = useApp.getState();
-      const show = pointer.current.over && Boolean(state.edges) && Boolean(state.selected);
+      const show =
+        pointer.current.over &&
+        Boolean(state.edges) &&
+        Boolean(state.selected) &&
+        state.tool === 'select' &&
+        !state.navHeld;
       if (!controller || !show) {
         controller?.edgeView.setHover(null);
         updateRing(false, false, 0);
@@ -266,7 +263,11 @@ export function useEdgeSelection(
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 && event.button !== 2) return;
     const state = useApp.getState();
+    // A press on the canvas takes keyboard focus off any sidebar control, so
+    // Space (hold to orbit) and the other shortcuts reach the viewport.
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     if (!state.selected || !state.edges) return;
+    if (state.tool !== 'select' || state.navHeld) return; // the camera owns this drag
     const controller = getActiveViewport();
     if (!controller) return;
 
@@ -280,7 +281,7 @@ export function useEdgeSelection(
 
     // Left adds, right removes. Alt+left also removes for trackpad users.
     const value: 0 | 1 = event.button === 2 || event.altKey ? 0 : 1;
-    remember(state.selected);
+    state.rememberSelection();
     paint.current = { value, pointerId: event.pointerId, lastX: event.clientX, lastY: event.clientY };
     if (under.length > 0) state.toggleEdges(under, value === 1);
     scheduleHover();
@@ -308,6 +309,8 @@ export function useEdgeSelection(
     stageRef.current?.releasePointerCapture?.(event.pointerId);
     const controller = getActiveViewport();
     if (controller) controller.controls.enabled = true;
+    // A stroke that changed nothing (a click on bare surface) is not an undo step.
+    useApp.getState().settleSelection();
     scheduleHover();
   };
 

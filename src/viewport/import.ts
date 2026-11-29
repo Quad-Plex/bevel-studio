@@ -60,7 +60,9 @@ export function useStlImport(): StlImport {
 
       const buffer = await file.arrayBuffer();
       const { result, mesh } = await getEngine().importStl(buffer, file.name);
-      useApp.getState().setImported(file.name, mesh, result.edges, result.meta, result.warnings);
+      useApp
+        .getState()
+        .setImported(file.name, mesh, result.edges, result.meta, result.warnings, result.repairs);
     } catch (reason) {
       useApp.getState().fail(`Could not read ${file.name}. ${describe(reason)}`);
     } finally {
@@ -87,7 +89,9 @@ export function useStlImport(): StlImport {
 
       const buffer = await response.arrayBuffer();
       const { result, mesh } = await getEngine().importStl(buffer, SAMPLE_NAME);
-      useApp.getState().setImported(SAMPLE_NAME, mesh, result.edges, result.meta, result.warnings);
+      useApp
+        .getState()
+        .setImported(SAMPLE_NAME, mesh, result.edges, result.meta, result.warnings, result.repairs);
     } catch (reason) {
       useApp.getState().fail(`Could not load the sample hook. ${describe(reason)}`);
     } finally {

@@ -14,12 +14,18 @@ import { useApp } from './store';
 export function useLivePreview(): void {
   const edges = useApp((state) => state.edges);
   const selected = useApp((state) => state.selected);
-  const params = useApp((state) => state.params);
+  // Only what the kernel reads. `smoothing` is a display setting; depending on
+  // the whole params object would re-run the bevel every time shading flips.
+  const width = useApp((state) => state.params.width);
+  const segments = useApp((state) => state.params.segments);
+  const profile = useApp((state) => state.params.profile);
+  const clampOverlap = useApp((state) => state.params.clampOverlap);
 
   useEffect(() => {
     if (!edges || !selected) return;
 
     const state = useApp.getState();
+    const params = state.params;
 
     const ids: number[] = [];
     for (let i = 0; i < selected.length; i++) if (selected[i]) ids.push(i);
@@ -62,5 +68,5 @@ export function useLivePreview(): void {
       cancelled = true;
       window.clearTimeout(handle);
     };
-  }, [edges, selected, params]);
+  }, [edges, selected, width, segments, profile, clampOverlap]);
 }

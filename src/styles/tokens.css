@@ -10,10 +10,15 @@
   --viewport-top: #171e22;
   --viewport-bottom: #0a0d0f;
 
-  /* type */
+  /* docked chrome (the inspector); opaque, unlike the floating glass */
+  --surface: #0f1418;
+  --surface-raised: #151b20;
+  --surface-line: rgba(255, 255, 255, 0.07);
+
+  /* type. Muted and subtle both clear WCAG AA (4.5:1) on --surface. */
   --fg: #e8edef;
-  --fg-muted: #8c9aa1;
-  --fg-subtle: #5c6a71;
+  --fg-muted: #9eacb3;
+  --fg-subtle: #7b8a91;
   --fg-inverse: #08100e;
 
   /* lines */

@@ -2,7 +2,9 @@ import type { ReactNode } from 'react';
 
 export type ButtonProps = {
   variant?: 'primary' | 'secondary' | 'ghost' | 'danger';
-  size?: 'sm' | 'md';
+  size?: 'sm' | 'md' | 'lg';
+  /** Fill the row. */
+  block?: boolean;
   disabled?: boolean;
   loading?: boolean;
   icon?: ReactNode;
@@ -14,6 +16,7 @@ export type ButtonProps = {
 export function Button({
   variant = 'secondary',
   size = 'md',
+  block = false,
   disabled = false,
   loading = false,
   icon,
@@ -25,7 +28,7 @@ export function Button({
   return (
     <button
       type={type}
-      className={`bs-btn bs-btn--${variant} bs-btn--${size}${busy ? ' is-loading' : ''}`}
+      className={`bs-btn bs-btn--${variant} bs-btn--${size}${block ? ' bs-btn--block' : ''}${busy ? ' is-loading' : ''}`}
       disabled={disabled || busy}
       aria-busy={busy || undefined}
       onClick={onClick}

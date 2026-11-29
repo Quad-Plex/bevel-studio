@@ -14,13 +14,16 @@ try {
   await page.waitForSelector('.inspector', { timeout: 60000 });
 
   // Trigger a preview through the width slider (keyboard so React sees it).
-  await page.focus('input[type=range]');
+  const widthSlider = await page.evaluateHandle(
+    () => [...document.querySelectorAll('label')].find((l) => l.textContent === 'Width')?.control,
+  );
+  await widthSlider.asElement().focus();
   await page.keyboard.press('ArrowRight');
   await page.keyboard.press('ArrowRight');
   await page.waitForFunction(
     () => {
       const first = document.querySelector('.stats dd');
-      return first && first.textContent && first.textContent.trim() !== '140';
+      return first && first.textContent && first.textContent.trim() !== '126';
     },
     { timeout: 30000 },
   );

@@ -13,6 +13,8 @@ through React.
 | `meshView.ts` | `MeshView`: zero-copy `BufferGeometry`, 30° creased normals, bevel-band tint, wireframe overlay |
 | `edgeView.ts` | `EdgeView`: thin all-edge layer + capped fat selected-edge layer |
 | `import.ts` | `useStlImport`: file picker, drop handling, parse + `computeBasicMeta`, loading yield, errors |
+| `useEdgeSelection.ts` | Brush selection: hover ring, add / remove strokes, `[` `]`, `A`, undo and redo. Owns the pointer only while the select tool is active and Space is not held |
+| `brush.ts`, `surface.ts`, `picking.ts` | Which edges a ring covers, BVH occlusion test, ray picking |
 | `registry.ts` | `getActiveViewport()` — the live controller, or `null` |
 | `theme.ts` | Reads a CSS token for canvas materials |
 | `Viewport.tsx` | Component wiring and overlays |
@@ -72,7 +74,12 @@ class SceneController {
 - **Camera / renderer:** `camera`, `renderer`, `domElement` are public. Orbit
   controls already own pointer/wheel listeners on the canvas; disable
   `viewport.controls.enabled` while a paint stroke is in progress, re-enable on
-  pointer up. Keyboard handling for tools belongs to the selection layer.
+  pointer up. Selection keys (`A`, `[` `]`, undo) belong to the selection layer;
+  app-wide keys (`F`, `W`, `C`, tools, file commands) are in `app/useShortcuts.ts`.
+- **Who gets the pointer:** the store's `tool` (`select` | `orbit`) and `navHeld`
+  (Space held) decide. In `select` a press on the model or an edge paints and
+  disables the controls; in `orbit`, or while Space is held, the selection hook
+  returns early and OrbitControls gets every drag, with no ring or hover.
 - **Picking:** `screenToRay(clientX, clientY)` returns a world-space `Ray` in
   model space. Pass a reusable `Ray` as the third argument to avoid allocations.
   `picking.ts` raycasts against `meshView.object.geometry`, which is the
@@ -127,8 +134,16 @@ under the model's minimum Z. The shadow map only updates when the mesh changes.
 
 ## Known limits
 
-- `toCreasedNormals` is three's implementation: one-time but memory-hungry on a
-  1 M-triangle mesh (it de-indexes the geometry and builds a hash of 3 M
-  vertices). The result is cached until the displayed mesh changes.
+- `toCreasedNormals` (`creasedNormals.ts`) is three's algorithm plus one rule: a
+  thin triangle (altitude under 0.1 mm) whose normal is over 60° from the
+  surface around its corner is the wall of a hairline step between two cutters'
+  surfaces, and takes that surface's normal instead of drawing a dark line (the
+  surface is that of the triangles at the corner that are not thin, or, beside a
+  long wall whose neighbours are all slivers, of the thin ones facing another way).
+  The kernel closes most such steps in the mesh itself (`stitch.ts`); this is for
+  the rest. It is
+  one-time but memory-hungry on a 1 M-triangle mesh (it de-indexes the geometry
+  and builds a hash of 3 M vertices). The result is cached until the displayed
+  mesh changes.
 - Fat lines above 30 000 selected edges are replaced by thin amber lines.
 - The base edge layer is one draw call for every edge; it is static per table.

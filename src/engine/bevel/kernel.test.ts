@@ -4,8 +4,12 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { parseStl } from '../io/stl';
 import { edgeKey, keyA, keyB, orderEdges } from '../topo/edgeOrder';
 import { analyzeParsedStl } from '../analyze';
-import { DEFAULT_BEVEL, EDGE_CANDIDATE, EDGE_CONCAVE, EDGE_CONVEX, type MeshData } from '../types';
+import { DEFAULT_BEVEL, EDGE_CONCAVE, EDGE_CONVEX, type MeshData } from '../types';
 import { bevelMesh, initKernel, manifoldToMesh, meshToManifold, meshToStl } from './kernel';
+import { countInsideFacing } from './insideFacing';
+import { buildBvh } from './bvh';
+import { planBevel } from './plan';
+import { arcPoints, section, sectionFrame } from './sweep';
 import { buildTopology } from './topology';
 
 /**
@@ -254,6 +258,45 @@ function cubeMesh(size = 20): MeshData {
   return { positions, indices };
 }
 
+/** The 20 mm cube turned by `degrees` about the axis (1, 2, 3), so no face is axis-aligned. */
+function rotatedCubeMesh(degrees: number): MeshData {
+  const cube = cubeMesh(20);
+  const a = (degrees * Math.PI) / 180;
+  const k = [1, 2, 3].map((x) => x / Math.hypot(1, 2, 3));
+  const c = Math.cos(a);
+  const s = Math.sin(a);
+  const positions = new Float32Array(cube.positions.length);
+  for (let i = 0; i < cube.positions.length; i += 3) {
+    const p = [cube.positions[i], cube.positions[i + 1], cube.positions[i + 2]];
+    const kv = k[0] * p[0] + k[1] * p[1] + k[2] * p[2];
+    const cr = [k[1] * p[2] - k[2] * p[1], k[2] * p[0] - k[0] * p[2], k[0] * p[1] - k[1] * p[0]];
+    for (let j = 0; j < 3; j++) positions[i + j] = p[j] * c + cr[j] * s + k[j] * kv * (1 - c);
+  }
+  return { positions, indices: cube.indices };
+}
+
+/** Triangles of the result that no cutter touched (still base surface) inside `inside`. */
+function baseTrianglesWhere(
+  result: { mesh: MeshData; bevelFaces?: Uint8Array },
+  inside: (p: number[]) => boolean,
+  minArea = 1e-3,
+): number {
+  const { positions: p, indices } = result.mesh;
+  const faces = result.bevelFaces;
+  if (!faces) throw new Error('the kernel attributed no faces');
+  let count = 0;
+  for (let t = 0; t < indices.length / 3; t++) {
+    if (faces[t] === 1) continue;
+    const v = [0, 1, 2].map((k) => [p[indices[t * 3 + k] * 3], p[indices[t * 3 + k] * 3 + 1], p[indices[t * 3 + k] * 3 + 2]]);
+    if (!v.every(inside)) continue;
+    const u = [v[1][0] - v[0][0], v[1][1] - v[0][1], v[1][2] - v[0][2]];
+    const w = [v[2][0] - v[0][0], v[2][1] - v[0][1], v[2][2] - v[0][2]];
+    const area = Math.hypot(u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]) / 2;
+    if (area > minArea) count++;
+  }
+  return count;
+}
+
 function edgeBetween(table: TestEdgeTable, mesh: MeshData, p0: number[], p1: number[]): number {
   const near = (a: number[], b: number[]) =>
     Math.abs(a[0] - b[0]) < 1e-6 && Math.abs(a[1] - b[1]) < 1e-6 && Math.abs(a[2] - b[2]) < 1e-6;
@@ -263,6 +306,38 @@ function edgeBetween(table: TestEdgeTable, mesh: MeshData, p0: number[], p1: num
     if ((near(a, p0) && near(b, p1)) || (near(a, p1) && near(b, p0))) return e;
   }
   throw new Error('edge not found');
+}
+
+/** The vertex of `mesh` closest to `p`, as stored (for `edgeBetween`). */
+function vertexNear(mesh: MeshData, p: number[]): number[] {
+  let best = -1;
+  let bestD = Infinity;
+  for (let i = 0; i < mesh.positions.length / 3; i++) {
+    const d = Math.hypot(mesh.positions[i * 3] - p[0], mesh.positions[i * 3 + 1] - p[1], mesh.positions[i * 3 + 2] - p[2]);
+    if (d < bestD) {
+      bestD = d;
+      best = i;
+    }
+  }
+  if (bestD > 0.05) throw new Error('no vertex near the point');
+  return [mesh.positions[best * 3], mesh.positions[best * 3 + 1], mesh.positions[best * 3 + 2]];
+}
+
+/**
+ * Pyramid on a regular `sides`-gon of circumradius `radius`, apex at (0, 0, height).
+ * Three sides make a tetrahedron. The apex is the last vertex.
+ */
+function pyramidMesh(sides: number, radius: number, height: number): MeshData {
+  const positions: number[] = [];
+  for (let i = 0; i < sides; i++) {
+    const a = (2 * Math.PI * i) / sides;
+    positions.push(radius * Math.cos(a), radius * Math.sin(a), 0);
+  }
+  positions.push(0, 0, height);
+  const indices: number[] = [];
+  for (let i = 0; i < sides; i++) indices.push(i, (i + 1) % sides, sides);
+  for (let j = 1; j < sides - 1; j++) indices.push(0, j + 1, j); // base, facing down
+  return { positions: new Float32Array(positions), indices: new Uint32Array(indices) };
 }
 
 /** The hook as the app sees it: parsed and repaired. */
@@ -299,6 +374,133 @@ function extrudeProfile(profile: number[][], h: number): MeshData {
 /** Boolean union through the kernel's own Manifold instance. */
 function unionMeshes(a: MeshData, b: MeshData): MeshData {
   return manifoldToMesh(meshToManifold(a).add(meshToManifold(b)));
+}
+
+/** Boolean difference through the kernel's own Manifold instance. */
+function subtractMeshes(a: MeshData, b: MeshData): MeshData {
+  return manifoldToMesh(meshToManifold(a).subtract(meshToManifold(b)));
+}
+
+/** The mesh turned by `degrees` about the z axis, so no wall is axis-aligned and coordinates stop being exact. */
+function turnedAboutZ(mesh: MeshData, degrees: number): MeshData {
+  const a = (degrees * Math.PI) / 180;
+  const c = Math.cos(a);
+  const s = Math.sin(a);
+  const positions = new Float32Array(mesh.positions.length);
+  for (let i = 0; i < positions.length; i += 3) {
+    positions[i] = mesh.positions[i] * c - mesh.positions[i + 1] * s;
+    positions[i + 1] = mesh.positions[i] * s + mesh.positions[i + 1] * c;
+    positions[i + 2] = mesh.positions[i + 2];
+  }
+  return { positions, indices: mesh.indices };
+}
+
+/** True when no two non-adjacent edges of the closed 2-D polygon cross. */
+/**
+ * Total length (mm) of the edges where a bevel triangle meets an original one at
+ * more than 45°: a step, not the few degrees of a polygon's facet. Sliver
+ * triangles (area under 1e-3 mm²) and short edges (blend ends) do not count.
+ */
+function ledgeLength(mesh: MeshData, bevel: Uint8Array): number {
+  const { positions: p, indices: idx } = mesh;
+  const normal = (t: number): { n: number[]; area: number } => {
+    const v = [0, 1, 2].map((k) => [0, 1, 2].map((j) => p[idx[t * 3 + k] * 3 + j]));
+    const a = [0, 1, 2].map((j) => v[1][j] - v[0][j]);
+    const b = [0, 1, 2].map((j) => v[2][j] - v[0][j]);
+    const c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const l = Math.hypot(c[0], c[1], c[2]);
+    // a triangle thinner than 3 µm (three nearly collinear vertices) has no normal worth the name
+    const longest = Math.max(Math.hypot(a[0], a[1], a[2]), Math.hypot(b[0], b[1], b[2]), Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]));
+    return { n: l > 0 ? c.map((x) => x / l) : [0, 0, 0], area: l / longest < 0.003 ? 0 : l / 2 };
+  };
+  const owners = new Map<string, number[]>();
+  for (let t = 0; t < idx.length / 3; t++) {
+    for (let k = 0; k < 3; k++) {
+      const a = idx[t * 3 + k];
+      const b = idx[t * 3 + ((k + 1) % 3)];
+      const key = a < b ? `${a}_${b}` : `${b}_${a}`;
+      const list = owners.get(key);
+      if (list) list.push(t);
+      else owners.set(key, [t]);
+    }
+  }
+  let total = 0;
+  for (const [key, tris] of owners) {
+    if (tris.length !== 2 || bevel[tris[0]] === bevel[tris[1]]) continue;
+    const first = normal(tris[0]);
+    const second = normal(tris[1]);
+    if (Math.min(first.area, second.area) < 1e-3) continue;
+    const cos = first.n[0] * second.n[0] + first.n[1] * second.n[1] + first.n[2] * second.n[2];
+    if (cos > Math.cos((45 * Math.PI) / 180)) continue;
+    const [a, b] = key.split('_').map(Number);
+    const length = Math.hypot(p[a * 3] - p[b * 3], p[a * 3 + 1] - p[b * 3 + 1], p[a * 3 + 2] - p[b * 3 + 2]);
+    if (length > 0.5) total += length;
+  }
+  return total;
+}
+
+/**
+ * Height (mm) of the tallest hairline wall: a thin triangle (altitude under 0.1 mm,
+ * at least 8 µm and 0.15 mm long) whose normal is over 60° from the area-weighted
+ * surface around at least two of its corners, the step where two surfaces that
+ * should meet are a little apart. A tab 0.06 mm wide at the hook tip's corner
+ * (2.4 mm) was 90 µm; the bevels' own facets are never such walls.
+ */
+function tallestWall(mesh: MeshData): number {
+  const { positions: p, indices: idx } = mesh;
+  const T = idx.length / 3;
+  const normal: number[][] = [];
+  const twice: number[] = [];
+  const altitude: number[] = [];
+  const longest: number[] = [];
+  for (let t = 0; t < T; t++) {
+    const v = [0, 1, 2].map((k) => [0, 1, 2].map((j) => p[idx[t * 3 + k] * 3 + j]));
+    const e = [[0, 1], [1, 2], [2, 0]].map(([a, b]) => [0, 1, 2].map((j) => v[b][j] - v[a][j]));
+    const c = [e[0][1] * e[2][2] - e[0][2] * e[2][1], e[0][2] * e[2][0] - e[0][0] * e[2][2], e[0][0] * e[2][1] - e[0][1] * e[2][0]];
+    const l = Math.hypot(c[0], c[1], c[2]);
+    const long = Math.max(...e.map((x) => Math.hypot(x[0], x[1], x[2])));
+    normal.push(l > 0 ? c.map((x) => x / l) : [0, 0, 0]);
+    twice.push(l);
+    longest.push(long);
+    altitude.push(l / (long || 1));
+  }
+  const around = new Map<number, number[]>();
+  for (let t = 0; t < T; t++) {
+    for (let k = 0; k < 3; k++) {
+      const list = around.get(idx[t * 3 + k]);
+      if (list) list.push(t);
+      else around.set(idx[t * 3 + k], [t]);
+    }
+  }
+  let tallest = 0;
+  for (let t = 0; t < T; t++) {
+    if (altitude[t] >= 0.1 || altitude[t] < 0.008 || longest[t] < 0.15) continue;
+    let far = 0;
+    for (let k = 0; k < 3; k++) {
+      const sum = [0, 0, 0];
+      for (const g of around.get(idx[t * 3 + k])!) for (let j = 0; j < 3; j++) sum[j] += normal[g][j] * twice[g];
+      const l = Math.hypot(sum[0], sum[1], sum[2]);
+      if (l > 1e-12 && (normal[t][0] * sum[0] + normal[t][1] * sum[1] + normal[t][2] * sum[2]) / l < 0.5) far++;
+    }
+    if (far >= 2) tallest = Math.max(tallest, altitude[t]);
+  }
+  return tallest;
+}
+
+function isSimplePolygon(poly: number[][]): boolean {
+  const cross = (a: number[], b: number[], c: number[]) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  const n = poly.length;
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue;
+      const a = poly[i];
+      const b = poly[(i + 1) % n];
+      const c = poly[j];
+      const d = poly[(j + 1) % n];
+      if (cross(a, b, c) * cross(a, b, d) < -1e-12 && cross(c, d, a) * cross(c, d, b) < -1e-12) return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -873,6 +1075,843 @@ describe('bevel kernel', () => {
 
     expect(result.status).toBe('NoError');
     expect(ms).toBeLessThan(120);
+  });
+
+  it('trims each end of a long chain only near that end (hook, 2.5 mm)', () => {
+    // The rim chain wraps around the rounded end of the hook. Its tail trim used
+    // to act in a cube that grows with the width and, at 2.5 mm, reached the
+    // chain's head and deleted cutter there, leaving base surface in the band.
+    const hook = loadHook();
+    const table = buildTestEdgeTable(hook);
+    const result = bevelMesh(hook, convexAtLeast(table, 20), { ...HOOK_PARAMS, width: 2.5 });
+    expect(result.manifold).toBe(true);
+    expect(
+      baseTrianglesWhere(result, (p) => p[0] <= -29.5 && p[1] <= -3.0 && p[1] >= -6.3 && p[2] >= 32.4),
+    ).toBe(0);
+  });
+
+  it('meets sweeps and blends cleanly on a model that is not axis-aligned', () => {
+    // Blend spheres were laid out along the world axes while every sweep lays
+    // its arc along its own faces, so a turned cube got ~1 500 triangles, most of
+    // them slivers where the two met. Aligned, the same cube is 308 triangles.
+    const cube = rotatedCubeMesh(17);
+    const table = buildTestEdgeTable(cube);
+    const edges = convexAtLeast(table, 20);
+    expect(edges.length).toBe(12);
+    const result = bevelMesh(cube, edges, PARAMS);
+
+    expect(result.status).toBe('NoError');
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    expect(Math.abs(result.volumeAfter - 7786.44)).toBeLessThan(0.5);
+    expect(result.mesh.indices.length / 3).toBeLessThan(750);
+
+    // Every vertex lies on the ideal rolling-ball surface (distance r from the
+    // inner cube) to within the chord sag of a four-segment arc, ~2 % of r.
+    const a = (-17 * Math.PI) / 180;
+    const k = [1, 2, 3].map((x) => x / Math.hypot(1, 2, 3));
+    const turn = (p: number[]) => {
+      const kv = k[0] * p[0] + k[1] * p[1] + k[2] * p[2];
+      const cr = [k[1] * p[2] - k[2] * p[1], k[2] * p[0] - k[0] * p[2], k[0] * p[1] - k[1] * p[0]];
+      return [0, 1, 2].map((j) => p[j] * Math.cos(a) + cr[j] * Math.sin(a) + k[j] * kv * (1 - Math.cos(a)));
+    };
+    const r = PARAMS.width;
+    const pos = result.mesh.positions;
+    for (let i = 0; i < pos.length; i += 3) {
+      const q = turn([pos[i], pos[i + 1], pos[i + 2]]);
+      const inner = q.map((x) => Math.min(Math.max(x, r), 20 - r));
+      const d = Math.hypot(q[0] - inner[0], q[1] - inner[1], q[2] - inner[2]);
+      if (d < 1e-6) continue;
+      expect(Math.abs(d - r)).toBeLessThan(0.04 * r);
+    }
+  });
+
+  it('turns a reflex corner on a circle instead of a mitre ridge', () => {
+    // Two beveled rims meet over the L-prism's inside edge at (3, 3). The rolling
+    // ball goes round that edge on a circle of radius r, so the bevel's footprint
+    // on the top face is a quarter disc about it. A mitre would end the footprint
+    // in a square corner, whose nearest vertices are ~1.41 r away.
+    const prism = lPrismMesh();
+    const table = buildTestEdgeTable(prism);
+    const a = edgeBetween(table, prism, [3, 3, 10], [6, 3, 10]);
+    const b = edgeBetween(table, prism, [3, 3, 10], [3, 6, 10]);
+    const r = 1;
+    const result = bevelMesh(prism, Uint32Array.of(a, b), { ...PARAMS, width: r });
+
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    expect(result.warnings.some((w) => w.severity === 'error')).toBe(false);
+
+    let nearest = Infinity;
+    const pos = result.mesh.positions;
+    for (let i = 0; i < pos.length; i += 3) {
+      if (Math.abs(pos[i + 2] - 10) > 1e-3 || pos[i] >= 3 || pos[i + 1] >= 3) continue;
+      const dx = 3 - pos[i];
+      const dy = 3 - pos[i + 1];
+      const angle = (Math.atan2(dy, dx) * 180) / Math.PI;
+      if (Math.abs(angle - 45) > 10) continue;
+      nearest = Math.min(nearest, Math.abs(Math.hypot(dx, dy) - r));
+    }
+    expect(nearest).toBeLessThan(0.08 * r);
+  });
+
+  it('rounds a partial corner into the unselected edge without breaking the solid', () => {
+    // Two edges of a corner are selected, the third is not. Mitred, the two
+    // rounded rims meet in a ridge; blended, the rounding runs out along the
+    // third edge. Checked on a turned cube too, so no face is axis-aligned.
+    for (const degrees of [0, 23]) {
+      const cube = degrees === 0 ? cubeMesh(20) : rotatedCubeMesh(degrees);
+      const table = buildTestEdgeTable(cube);
+      const incident = new Map<number, number[]>();
+      for (const e of convexAtLeast(table, 20)) {
+        for (const v of [table.v[e * 2], table.v[e * 2 + 1]]) incident.set(v, [...(incident.get(v) ?? []), e]);
+      }
+      const corner = [...incident.values()].find((edges) => edges.length === 3)!;
+      const result = bevelMesh(cube, Uint32Array.from(corner.slice(0, 2)), PARAMS);
+
+      expect(result.status).toBe('NoError');
+      expect(result.manifold).toBe(true);
+      expect(result.selfIntersections).toBe(0);
+      expect(result.warnings.some((w) => w.severity === 'error')).toBe(false);
+      expect(result.volumeAfter).toBeLessThan(8000);
+      expect(result.volumeAfter).toBeGreaterThan(7800);
+    }
+  });
+
+  it('runs a groove out through an end wall without leaving a skin of the wall (hook)', () => {
+    // The hook's top rim edge ends on the arm's left wall. A cutter that stops
+    // exactly in the wall's plane leaves the two faces coplanar, and the boolean
+    // then kept a flat triangle of the wall across the groove's end, reaching
+    // out to the original corner vertex.
+    const hook = loadHook();
+    const table = buildTestEdgeTable(hook);
+    const corner = vertexNear(hook, [-32.74, -0.07, 35]);
+    const other = vertexNear(hook, [12.27, -0.07, 35]);
+    const edge = edgeBetween(table, hook, corner, other);
+    for (const width of [1.5, 2]) {
+      const result = bevelMesh(hook, Uint32Array.of(edge), { ...HOOK_PARAMS, width });
+      expect(result.manifold).toBe(true);
+      expect(result.selfIntersections).toBe(0);
+      expect(nearestVertex(result.mesh, corner)).toBeGreaterThan(0.05);
+    }
+  });
+
+  it('keeps a blend and the sweep it meets the same size when the clamp ramps the radius (hook)', () => {
+    // Auto-limit lets the radius grow along an edge from a narrow node. The sweep
+    // used to be cut at the blend's ring plane with the radius it had reached by
+    // then, larger than the blend's, so the two met in a flat step across the
+    // corner. It now starts at that plane with the blend's own radius.
+    const hook = loadHook();
+    const table = buildTestEdgeTable(hook);
+    const top = vertexNear(hook, [-32.74, -0.07, 35]);
+    const edges = [
+      edgeBetween(table, hook, top, vertexNear(hook, [-32.74, -0.07, 0])),
+      edgeBetween(table, hook, top, vertexNear(hook, [-32.71, -3.07, 35])),
+      edgeBetween(table, hook, top, vertexNear(hook, [12.27, -0.07, 35])),
+    ];
+    const result = bevelMesh(hook, Uint32Array.from(edges), { ...HOOK_PARAMS, width: 2, clampOverlap: true });
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+
+    // a flat face across the corner, facing along the edge that leaves it
+    const { positions: p, indices } = result.mesh;
+    let steps = 0;
+    for (let t = 0; t < indices.length / 3; t++) {
+      const v = [0, 1, 2].map((k) => [p[indices[t * 3 + k] * 3], p[indices[t * 3 + k] * 3 + 1], p[indices[t * 3 + k] * 3 + 2]]);
+      const u = [v[1][0] - v[0][0], v[1][1] - v[0][1], v[1][2] - v[0][2]];
+      const w = [v[2][0] - v[0][0], v[2][1] - v[0][1], v[2][2] - v[0][2]];
+      const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+      const area = Math.hypot(n[0], n[1], n[2]) / 2;
+      if (area < 0.005 || Math.abs(n[1]) / (2 * area) < 0.99) continue;
+      const c = [0, 1, 2].map((k) => (v[0][k] + v[1][k] + v[2][k]) / 3);
+      if (c[0] > -31.2 || c[0] < -33 || c[1] > -0.5 || c[1] < -3 || c[2] < 33) continue;
+      steps++;
+    }
+    expect(steps).toBe(0);
+  });
+
+  it('bevels a closed rim loop (a faceted circle) over its whole length', () => {
+    // A circle cut into 48 facets is one closed chain. Built as an open chain
+    // with its two ends trimmed against each other, its long extension stubs cut
+    // most of the cutter away once the width passed ~1 mm and the rim was barely
+    // beveled. By Pappus, one rim removes 2π(ρ − 0.223 r)·(1 − π/4) r².
+    const cylinder = extrudeProfile(
+      Array.from({ length: 48 }, (_, i) => [10 * Math.cos((2 * Math.PI * i) / 48), 10 * Math.sin((2 * Math.PI * i) / 48)]),
+      20,
+    );
+    const table = buildTestEdgeTable(cylinder);
+    const edges = convexAtLeast(table, 20);
+    expect(edges.length).toBe(96);
+    for (const r of [0.8, 2, 4]) {
+      const result = bevelMesh(cylinder, edges, { ...PARAMS, width: r, clampOverlap: true });
+      expect(result.status).toBe('NoError');
+      expect(result.manifold, `r=${r}`).toBe(true);
+      expect(result.selfIntersections, `r=${r}`).toBe(0);
+      const removed = result.volumeBefore - result.volumeAfter;
+      const expected = 2 * 2 * Math.PI * (10 - 0.223 * r) * (1 - Math.PI / 4) * r * r;
+      expect(removed / expected, `r=${r}`).toBeGreaterThan(0.95);
+      expect(removed / expected, `r=${r}`).toBeLessThan(1.15);
+      expect(result.mesh.indices.length / 3).toBeLessThan(1500);
+    }
+  });
+
+  it('rounds the apex of a sharp spike (blend frame far from the corner)', () => {
+    // 8 × 8 base, 40 mm tall: the ball touching the four faces sits ~7 radii
+    // below the tip, outside the search box the blend used to allow, so the apex
+    // got no blend and the four sweeps crossed there.
+    const spike = pyramidMesh(4, 8, 40);
+    const table = buildTestEdgeTable(spike);
+    const edges = convexAtLeast(table, 20);
+    expect(edges.length).toBe(8);
+    for (const width of [0.5, 1]) {
+      const result = bevelMesh(spike, edges, { ...PARAMS, width, clampOverlap: false });
+      expect(result.manifold, `width ${width}`).toBe(true);
+      expect(result.selfIntersections, `width ${width}`).toBe(0);
+      expect(result.warnings.some((w) => w.code === 'bevel.corner')).toBe(false);
+      expect(nearestVertex(result.mesh, [0, 0, 40])).toBeGreaterThan(0.5);
+    }
+  });
+
+  it('keeps the corner ball inside a small part (tetrahedron, width above its inscribed radius)', () => {
+    // Edge 20 mm: the inscribed ball has radius 4.08. The ball in the corner
+    // where three faces meet at the tip is tangent to those three faces only,
+    // and at 5.6 mm its centre lies outside the part, on the far side of the
+    // fourth face. The corner is limited to what fits.
+    const tetra = pyramidMesh(3, 20 / Math.sqrt(3), (20 * Math.sqrt(2)) / Math.sqrt(3));
+    const table = buildTestEdgeTable(tetra);
+    const apex = 3;
+    const edges = Array.from(convexAtLeast(table, 20)).filter((e) => table.v[e * 2] === apex || table.v[e * 2 + 1] === apex);
+    expect(edges.length).toBe(3);
+    const result = bevelMesh(tetra, Uint32Array.from(edges), { ...PARAMS, width: 8, clampOverlap: true });
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    expect(Math.max(...Array.from(result.appliedWidth))).toBeLessThan(4.2);
+  });
+
+  it('rounds a corner where four selected edges meet an unselected fifth', () => {
+    // The apex of a pentagonal pyramid with one apex edge left out. With an
+    // unselected edge there the four sweeps used to be mitred against each
+    // other, which crossed at the tip; now they meet in the corner blend.
+    const pyramid = pyramidMesh(5, 12, 22);
+    const table = buildTestEdgeTable(pyramid);
+    const apex = 5;
+    const edges = Array.from(convexAtLeast(table, 20)).filter((e) => table.v[e * 2] === apex || table.v[e * 2 + 1] === apex);
+    expect(edges.length).toBe(5);
+    const result = bevelMesh(pyramid, Uint32Array.from(edges.slice(0, 4)), { ...PARAMS, width: 1.6, clampOverlap: false });
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    expect(result.warnings.some((w) => w.severity === 'error')).toBe(false);
+  });
+
+  it('lets the hook tip take a broad bevel instead of shrinking to a sliver', () => {
+    // The tip is a 69° wedge next to a 0.45 mm facet. Measured from the stations
+    // beside its corners, its faces looked a few tenths of a mm wide and the clamp
+    // took the radius down to 0.35 mm; measured along the surface (over the
+    // creases between facets, not counting the wedge's own corner) it keeps >1 mm.
+    const hook = loadHook();
+    const table = buildTestEdgeTable(hook);
+    const edges = convexAtLeast(table, 20);
+    const result = bevelMesh(hook, edges, { ...HOOK_PARAMS, width: 2, clampOverlap: true });
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    const tip = edgeBetween(table, hook, vertexNear(hook, [-16.98, -26.89, 0]), vertexNear(hook, [-16.98, -26.89, 35]));
+    const far = edgeBetween(table, hook, vertexNear(hook, [-16.98, -21.63, 0]), vertexNear(hook, [-16.98, -21.63, 35]));
+    expect(result.appliedWidth[Array.from(edges).indexOf(tip)]).toBeGreaterThan(1);
+    expect(result.appliedWidth[Array.from(edges).indexOf(far)]).toBeGreaterThan(1);
+  });
+
+  it('keeps the cutter section a simple polygon at any dihedral, profile and segment count', () => {
+    // The boxy profile used to push the arc away from its chord, which on a
+    // sharp wedge (dihedral above ~110°) carried it out through the faces and
+    // folded the section over itself: the cutter then crossed itself.
+    for (let dihedral = 20; dihedral <= 170; dihedral += 10) {
+      const t = (dihedral * Math.PI) / 180;
+      for (const concave of [false, true]) {
+        const frame = sectionFrame([1, 0, 0], [Math.cos(t), Math.sin(t), 0], [0, 0, 1], concave);
+        if (!frame) continue;
+        for (const profile of [0, 0.25, 0.5, 0.75, 1]) {
+          for (const segments of [1, 2, 3, 4, 6, 8, 12]) {
+            for (const lead of [0, (20 * Math.PI) / 180]) {
+              const pts = section(1, frame, segments, profile, 0, 0.12, lead);
+              const poly: number[][] = [];
+              for (let k = 0; k < pts.length; k += 2) poly.push([pts[k], pts[k + 1]]);
+              expect(isSimplePolygon(poly), `${dihedral}° ${concave ? 'concave' : 'convex'} profile ${profile} × ${segments} lead ${lead}`).toBe(true);
+            }
+          }
+        }
+      }
+    }
+    // the boxy arc still ends at the same tangent points and bulges toward the corner
+    const frame = sectionFrame([1, 0, 0], [0, 1, 0], [0, 0, 1], false)!;
+    const round = arcPoints(1, frame, 4, 0.5, 0);
+    const boxy = arcPoints(1, frame, 4, 1, 0);
+    expect(boxy[0]).toBeCloseTo(round[0], 9);
+    expect(boxy[1]).toBeCloseTo(round[1], 9);
+    expect(boxy[4]).toBeLessThan(round[4]);
+  });
+
+  it('turns the rims round an inside fillet at every profile and segment count (L prism)', () => {
+    // The fillet's arc on the cap is one straight chord at profile 0 (not several
+    // that touch end to end), and the rim and the arc reach a hair past the
+    // plane they meet on: trimmed to exactly it they left a membrane of the base.
+    const mesh = lPrismMesh();
+    const table = buildTestEdgeTable(mesh);
+    const ids = Uint32Array.from([
+      edgeBetween(table, mesh, [3, 3, 0], [3, 3, 10]),
+      edgeBetween(table, mesh, [6, 3, 10], [3, 3, 10]),
+      edgeBetween(table, mesh, [3, 3, 10], [3, 6, 10]),
+      edgeBetween(table, mesh, [6, 3, 0], [3, 3, 0]),
+      edgeBetween(table, mesh, [3, 3, 0], [3, 6, 0]),
+    ]);
+    for (const profile of [0, 0.5, 1]) {
+      for (const segments of [1, 3, 4, 8]) {
+        for (const width of [0.2, 0.5]) {
+          const label = `profile ${profile}, ${segments} segments, width ${width}`;
+          const result = bevelMesh(mesh, ids, { ...PARAMS, width, segments, profile, clampOverlap: true });
+          expect(result.manifold, label).toBe(true);
+          expect(result.selfIntersections, label).toBe(0);
+          expect(countInsideFacing(result.mesh, 6000), label).toBe(0);
+        }
+      }
+    }
+  });
+
+  it('rounds the fillets round the foot of a boss without a membrane at the outside corner', () => {
+    // Two fillets along the base of a block meet at its (unselected) vertical edge.
+    // Neither is a chain with the other, so they are separate solids that meet on
+    // a mitre plane; trimmed to exactly it they left a zero-thickness fin there.
+    const plate = extrudeProfile([[0, 0], [30, 0], [30, 30], [0, 30]], 5);
+    const boss = extrudeProfile([[10, 10], [20, 10], [20, 20], [10, 20]], 10);
+    for (let i = 2; i < boss.positions.length; i += 3) boss.positions[i] += 5;
+    // turned off the axes: two walls that meet at 90° on a mitre plane share exact
+    // coordinates only when they are axis-aligned
+    const mesh = turnedAboutZ(unionMeshes(plate, boss), 33);
+    const table = buildTestEdgeTable(mesh);
+    const foot: number[] = [];
+    const sharp: number[] = [];
+    for (let e = 0; e < table.count; e++) {
+      if (table.dihedral[e] < 20 || table.convex[e] === 2) continue;
+      sharp.push(e);
+      if (table.convex[e] === 0) foot.push(e);
+    }
+    expect(foot.length).toBe(4);
+    for (const [name, ids] of [['foot only', foot], ['every edge', sharp]] as const) {
+      for (const profile of [0, 0.5, 1]) {
+        for (const segments of [1, 4]) {
+          for (const width of [0.5, 1.5]) {
+            const label = `${name}, profile ${profile}, ${segments} segments, width ${width}`;
+            const result = bevelMesh(mesh, Uint32Array.from(ids), { ...PARAMS, width, segments, profile, clampOverlap: true });
+            expect(result.manifold, label).toBe(true);
+            expect(result.selfIntersections, label).toBe(0);
+            expect(countInsideFacing(result.mesh, 6000), label).toBe(0);
+          }
+        }
+      }
+    }
+  });
+
+  it('ends an inside fillet at a slanted wall without leaving a skin of the wall', () => {
+    // A 45° notch cut into a block: the fillet along its floor ends against the
+    // notch's slanted end wall with material behind it. Its end face is coplanar
+    // with that wall unless it reaches a hair into the material, and the boolean
+    // then leaves a triangle of the end face standing inside the solid.
+    const block = extrudeProfile([[0, 0], [24, 0], [24, 24], [0, 24]], 12);
+    const c = Math.SQRT1_2;
+    const corner = (x: number, y: number) => [12 + x * c - y * c, -2 + x * c + y * c];
+    const notch = extrudeProfile([corner(0, 0), corner(40, 0), corner(40, 10), corner(0, 10)], 10);
+    for (let i = 2; i < notch.positions.length; i += 3) notch.positions[i] += 8;
+    const mesh = subtractMeshes(block, notch);
+    const table = buildTestEdgeTable(mesh);
+    const floor = edgeBetween(table, mesh, vertexNear(mesh, [10, 0, 8]), vertexNear(mesh, [4.93, 5.07, 8]));
+    expect(table.convex[floor]).toBe(0);
+    const result = bevelMesh(mesh, Uint32Array.of(floor), { ...PARAMS, width: 0.32, segments: 4, profile: 0, clampOverlap: true });
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    expect(countInsideFacing(result.mesh)).toBe(0);
+  });
+
+  it('turns the fillets round the foot of a block on a revolved section, plain or beveled corner (boss on a plate)', () => {
+    // Two inside fillets along the foot of a block meet at its vertical edge. The
+    // rolling ball goes round that edge (or round its rounding, when the edge is
+    // beveled too) instead of the two fillets meeting in a mitred ridge, and the
+    // rounding of the edge must not cut the fillet back.
+    const plate = extrudeProfile([[0, 0], [30, 0], [30, 30], [0, 30]], 5);
+    const boss = extrudeProfile([[10, 10], [20, 10], [20, 20], [10, 20]], 10);
+    for (let i = 2; i < boss.positions.length; i += 3) boss.positions[i] += 5;
+    const mesh = turnedAboutZ(unionMeshes(plate, boss), 21);
+    const table = buildTestEdgeTable(mesh);
+    const foot: number[] = [];
+    const sharp: number[] = [];
+    for (let e = 0; e < table.count; e++) {
+      if (table.dihedral[e] < 20 || table.convex[e] === 2) continue;
+      sharp.push(e);
+      if (table.convex[e] === 0) foot.push(e);
+    }
+    for (const [name, ids] of [['foot only', foot], ['every edge', sharp]] as const) {
+      const labels: string[] = [];
+      const result = bevelMesh(mesh, Uint32Array.from(ids), { ...PARAMS, width: 1, segments: 4, profile: 0.5, clampOverlap: true }, undefined, {
+        onCutter: (label) => labels.push(label),
+      });
+      expect(result.manifold, name).toBe(true);
+      expect(result.selfIntersections, name).toBe(0);
+      expect(countInsideFacing(result.mesh, 6000), name).toBe(0);
+      expect(labels.filter((l) => l.startsWith('wrap')).length, name).toBe(4);
+      expect(result.warnings.some((w) => w.code === 'bevel.mixedCorner'), name).toBe(false);
+    }
+  });
+
+  it('follows an inside fillet round its arc and fades out along the rim that is not selected (L prism)', () => {
+    // The vertical inside edge and one of the two top rims at its corner. The
+    // other rim stays sharp, but the bevel does not stop dead at the arc: it runs
+    // out along that rim, as at a partial corner.
+    const mesh = lPrismMesh();
+    const table = buildTestEdgeTable(mesh);
+    const inside = edgeBetween(table, mesh, [3, 3, 0], [3, 3, 10]);
+    const chosen = edgeBetween(table, mesh, [6, 3, 10], [3, 3, 10]);
+    const idle = edgeBetween(table, mesh, [3, 3, 10], [3, 6, 10]);
+    for (const profile of [0, 0.5, 1]) {
+      for (const segments of [1, 4, 8]) {
+        const label = `profile ${profile}, ${segments} segments`;
+        const labels: string[] = [];
+        const result = bevelMesh(
+          mesh,
+          Uint32Array.of(inside, chosen),
+          { ...PARAMS, width: 0.5, segments, profile, clampOverlap: true },
+          undefined,
+          { onCutter: (l) => labels.push(l) },
+        );
+        expect(result.manifold, label).toBe(true);
+        expect(result.selfIntersections, label).toBe(0);
+        expect(countInsideFacing(result.mesh, 6000), label).toBe(0);
+        expect(result.warnings.some((w) => w.code === 'bevel.mixedCorner'), label).toBe(false);
+        expect(labels.some((l) => l.split(/[ >]/).includes(String(idle))), label).toBe(true);
+      }
+    }
+  });
+
+  it('offers a slightly narrower bevel when a corner still crosses itself (hook tip, 2 segments)', () => {
+    // At this width and two segments the rounding of the tip's 69° wedge grazes
+    // the crease next to it and leaves a sliver pair that crosses. The kernel
+    // tries the whole bevel a little narrower and says so.
+    const hook = loadHook();
+    const table = buildTestEdgeTable(hook);
+    const at = (x: number, y: number, z: number) => vertexNear(hook, [x, y, z]);
+    const edges = Uint32Array.from([
+      edgeBetween(table, hook, at(-16.98, -21.63, 0), at(-16.98, -26.89, 0)),
+      edgeBetween(table, hook, at(-17.44, -21.45, 0), at(-16.98, -21.63, 0)),
+      edgeBetween(table, hook, at(-16.98, -26.89, 35), at(-16.98, -21.63, 35)),
+      edgeBetween(table, hook, at(-16.98, -21.63, 0), at(-16.98, -21.63, 35)),
+      edgeBetween(table, hook, at(-16.98, -21.63, 35), at(-17.44, -21.45, 35)),
+    ]);
+    const params = { ...HOOK_PARAMS, width: 2.4, segments: 2, clampOverlap: true };
+    const result = bevelMesh(hook, edges, params);
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    expect(result.warnings.some((w) => w.severity === 'error')).toBe(false);
+    // the safety net can be switched off, and the kernel's own result is then reported as it is
+    const raw = bevelMesh(hook, edges, params, undefined, { narrowing: false });
+    expect(raw.warnings.some((w) => w.code === 'bevel.narrowed')).toBe(false);
+  });
+
+  it('eases a non-circular profile back to circular where it meets a corner blend (cube)', () => {
+    // The corner blend is a sphere, so a boxy or chamfer-ish sweep met it in a
+    // step: a dome standing in the corner with the profile's edges running off it.
+    // The sweep now reaches the blend with the circle's section, and the profile
+    // returns over the radius that follows.
+    const cube = cubeMesh(20);
+    const table = buildTestEdgeTable(cube);
+    const edges = convexAtLeast(table, 20);
+    expect(edges.length).toBe(12);
+    for (const profile of [0, 0.25, 0.75, 1]) {
+      for (const segments of [1, 4, 6]) {
+        const label = `profile ${profile}, ${segments} segments`;
+        const result = bevelMesh(cube, edges, { ...PARAMS, width: 3, segments, profile, clampOverlap: true }, undefined, { narrowing: false });
+        expect(result.manifold, label).toBe(true);
+        expect(result.selfIntersections, label).toBe(0);
+        expect(countInsideFacing(result.mesh, 6000), label).toBe(0);
+        // the middle of an edge keeps the profile: the boxy one removes less than the circle, the chamfer more
+        const round = bevelMesh(cube, edges, { ...PARAMS, width: 3, segments, profile: 0.5, clampOverlap: true }, undefined, { narrowing: false });
+        if (profile === 1 && segments > 1) expect(result.volumeAfter).toBeGreaterThan(round.volumeAfter);
+        if (profile === 0 && segments > 1) expect(result.volumeAfter).toBeLessThan(round.volumeAfter);
+      }
+    }
+  });
+
+  it('turns the foot fillets round a beveled corner edge at the boxy profiles too (boss on a plate)', () => {
+    const plate = extrudeProfile([[0, 0], [30, 0], [30, 30], [0, 30]], 5);
+    const boss = extrudeProfile([[10, 10], [20, 10], [20, 20], [10, 20]], 10);
+    for (let i = 2; i < boss.positions.length; i += 3) boss.positions[i] += 5;
+    const mesh = turnedAboutZ(unionMeshes(plate, boss), 14);
+    const table = buildTestEdgeTable(mesh);
+    const sharp: number[] = [];
+    for (let e = 0; e < table.count; e++) if (table.dihedral[e] >= 20 && table.convex[e] !== 2) sharp.push(e);
+    for (const profile of [0.5, 0.75, 1]) {
+      const result = bevelMesh(mesh, Uint32Array.from(sharp), { ...PARAMS, width: 1, segments: 4, profile, clampOverlap: true }, undefined, { narrowing: false });
+      expect(result.manifold, `profile ${profile}`).toBe(true);
+      expect(result.selfIntersections, `profile ${profile}`).toBe(0);
+      expect(result.warnings.some((w) => w.code === 'bevel.mixedCorner'), `profile ${profile}`).toBe(false);
+    }
+  });
+
+  it('never gives an edge a narrower bevel when a wider one is asked for (hook tip, polyhedra, L prism)', () => {
+    // At 2.00 mm the hook's tip took 1.14 mm; at 2.05 mm it took 0.53. The limits
+    // each had a threshold in the width asked for: a wedge exception that switched
+    // off past L / k, rays that reached only 2·k·width, a ball-fit search from the
+    // request, a second planning pass that only ran when something narrowed, and
+    // a room-sharing rule that shrank one end as the other was asked for more.
+    const cases: [string, MeshData, (t: TestEdgeTable) => Uint32Array, number][] = [
+      ['hook', loadHook(), (t) => convexAtLeast(t, 20), 3],
+      ['octahedron', pyramidMesh(4, 12, 12), (t) => convexAtLeast(t, 20), 12],
+      ['tetrahedron', pyramidMesh(3, 20 / Math.sqrt(3), (20 * Math.sqrt(2)) / Math.sqrt(3)), (t) => convexAtLeast(t, 20), 10],
+      ['L prism', lPrismMesh(), (t) => convexAtLeast(t, 20), 3],
+    ];
+    for (const [name, mesh, pick, scale] of cases) {
+      const table = buildTestEdgeTable(mesh);
+      const edges = pick(table);
+      const topo = buildTopology(mesh);
+      const bvh = buildBvh(mesh);
+      let previous: Float32Array | null = null;
+      for (let step = 1; step <= 40; step++) {
+        const width = (2 * scale * step) / 40;
+        const plan = planBevel(mesh, topo, edges, { ...PARAMS, width, clampOverlap: true }, width, bvh);
+        if (previous) {
+          for (let k = 0; k < edges.length; k++) {
+            expect(plan.appliedWidth[k], `${name}: edge ${edges[k]} at ${width.toFixed(2)} mm`).toBeGreaterThanOrEqual(previous[k] - 1e-4);
+          }
+        }
+        previous = plan.appliedWidth;
+      }
+    }
+  });
+
+  it('spaces the arc of a sweep like the great circle of its corner blend, on any dihedral', () => {
+    // The blend's sphere is bent from a quarter circle onto the two face normals,
+    // so its points on the circle between them are at a·cos(90° f) + b·sin(90° f).
+    // An even angular spacing agrees at 90° only; at 111° (the hook tip) the two
+    // differed by 0.07 radii, and sweep and blend met in slivers and a hairline.
+    for (const degrees of [60, 90, 111, 150]) {
+      const t = (degrees * Math.PI) / 180;
+      const frame = sectionFrame([1, 0, 0], [Math.cos(t), Math.sin(t), 0], [0, 0, 1], false)!;
+      const rho = 1.5;
+      const arc = arcPoints(rho, frame, 6, 0.5, 0);
+      const cx = rho / frame.cosHalf;
+      const a = [-frame.cosHalf, -frame.sinHalf];
+      const b = [-frame.cosHalf, frame.sinHalf];
+      for (let j = 0; j <= 6; j++) {
+        const phi = (Math.PI / 2) * (j / 6);
+        const d = [a[0] * Math.cos(phi) + b[0] * Math.sin(phi), a[1] * Math.cos(phi) + b[1] * Math.sin(phi)];
+        const l = Math.hypot(d[0], d[1]);
+        expect(arc[j * 2], `${degrees}° point ${j} x`).toBeCloseTo(cx + (rho * d[0]) / l, 9);
+        expect(arc[j * 2 + 1], `${degrees}° point ${j} y`).toBeCloseTo((rho * d[1]) / l, 9);
+        // still on the circle
+        expect(Math.hypot(arc[j * 2] - cx, arc[j * 2 + 1])).toBeCloseTo(rho, 9);
+      }
+    }
+  });
+
+  it('leaves no step where a corner blend meets the next facet past a short one (hook tip, 2 mm, Auto-limit off)', () => {
+    // The tip's 69° corner is followed by a 0.49 mm facet and then a longer one that
+    // turns slightly away. At 2 mm and more the corner's sphere reached 1 mm past the
+    // short facet and ended against the next facet's sweep in a 0.18 mm step (a dark
+    // ledge across the bevel). The corner's radius is now capped so that stays small.
+    const hook = loadHook();
+    const table = buildTestEdgeTable(hook);
+    const edges = convexAtLeast(table, 20);
+    const result = bevelMesh(hook, edges, { ...HOOK_PARAMS, width: 2, clampOverlap: false }, undefined, { narrowing: false });
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    const m = result.mesh;
+    const heightAt = (x: number, y: number): number => {
+      let best = -Infinity;
+      for (let t = 0; t < m.indices.length / 3; t++) {
+        const v = [0, 1, 2].map((k) => [m.positions[m.indices[t * 3 + k] * 3], m.positions[m.indices[t * 3 + k] * 3 + 1], m.positions[m.indices[t * 3 + k] * 3 + 2]]);
+        const d = (v[1][1] - v[2][1]) * (v[0][0] - v[2][0]) + (v[2][0] - v[1][0]) * (v[0][1] - v[2][1]);
+        if (Math.abs(d) < 1e-12) continue;
+        const l1 = ((v[1][1] - v[2][1]) * (x - v[2][0]) + (v[2][0] - v[1][0]) * (y - v[2][1])) / d;
+        const l2 = ((v[2][1] - v[0][1]) * (x - v[2][0]) + (v[0][0] - v[2][0]) * (y - v[2][1])) / d;
+        if (l1 < -1e-9 || l2 < -1e-9 || 1 - l1 - l2 < -1e-9) continue;
+        best = Math.max(best, l1 * v[0][2] + l2 * v[1][2] + (1 - l1 - l2) * v[2][2]);
+      }
+      return best;
+    };
+    // across the bevel next to the tip's corner, 0.05 mm apart; the surface slopes, but it does not jump
+    let previous = heightAt(-19.6, -20.8);
+    for (let i = 1; i <= 44; i++) {
+      const s = i / 44;
+      const z = heightAt(-19.6 + s * 2.2, -20.8 - s * 1.4);
+      expect(Math.abs(z - previous), `sample ${i}`).toBeLessThan(0.1);
+      previous = z;
+    }
+  });
+
+  it('leaves no ledge where a bevel ties back into a faceted curve (hook tip, any width)', () => {
+    // The tip's wall is a curve cut into facets that bends away from the bevel's
+    // face by 8° after 0.47 mm. A bevel wider than that ends on the first facet's
+    // plane, a hair below the next facet, and its cutter used to stand there as a
+    // wall: a dark hairline the whole height of the part, 22 µm wide at 0.85 mm
+    // and 49 µm at 2.65 mm. The cutter's feet now lean along the face and the cut
+    // ends in a point on the surface instead.
+    const hook = loadHook();
+    const table = buildTestEdgeTable(hook);
+    const edges = convexAtLeast(table, 20);
+    for (const width of [0.5, 0.85, 1.5, 2.4, 2.65]) {
+      const result = bevelMesh(hook, edges, { ...HOOK_PARAMS, width, clampOverlap: true }, undefined, { narrowing: false });
+      expect(result.manifold).toBe(true);
+      expect(result.selfIntersections).toBe(0);
+      expect(ledgeLength(result.mesh, result.bevelFaces!), `width ${width}`).toBeLessThan(1);
+      expect(tallestWall(result.mesh), `width ${width}`).toBeLessThan(0.04);
+    }
+  });
+
+  it('closes the hairline step between a corner sphere and the sweep beside it (hook tip, 8 segments, profile 0.75)', () => {
+    // Past a short facet the corner's sphere and the next facet's sweep meet a few
+    // tens of microns apart; the boolean left a wall of that height between them, a
+    // thin dark slit at the tip. The kernel collapses it, and the result stays a
+    // valid solid with the same volume to within the step's own.
+    const hook = loadHook();
+    const table = buildTestEdgeTable(hook);
+    const edges = convexAtLeast(table, 20);
+    const params = { ...HOOK_PARAMS, width: 1.5, segments: 8, profile: 0.75, clampOverlap: false };
+    const plain = bevelMesh(hook, edges, params, undefined, { narrowing: false, stitch: false });
+    const result = bevelMesh(hook, edges, params, undefined, { narrowing: false });
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    expect(result.insideFacing ?? 0).toBe(0);
+    expect(result.stitched ?? 0).toBeGreaterThan(20);
+    expect(result.mesh.indices.length).toBeLessThan(plain.mesh.indices.length);
+    expect(Math.abs(result.volumeAfter - plain.volumeAfter)).toBeLessThan(0.0005 * plain.volumeAfter);
+    // the wall (its plane faces (0.93, -0.36, 0)) stood along the whole arc of the
+    // joint as a strip of thin triangles
+    const wallFacing = (mesh: MeshData): number => {
+      let count = 0;
+      for (let t = 0; t < mesh.indices.length / 3; t++) {
+        const v = [0, 1, 2].map((k) => [0, 1, 2].map((j) => mesh.positions[mesh.indices[t * 3 + k] * 3 + j]));
+        if (!v.every((p) => p[0] > -18.4 && p[0] < -17.4 && p[1] > -22.2 && p[1] < -21 && p[2] > 33.6 && p[2] < 34.9)) continue;
+        const a = [0, 1, 2].map((j) => v[1][j] - v[0][j]);
+        const b = [0, 1, 2].map((j) => v[2][j] - v[0][j]);
+        const n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        const l = Math.hypot(n[0], n[1], n[2]);
+        if (l > 0 && Math.abs(n[0] * 0.93 - n[1] * 0.36) / l > 0.9) count++;
+      }
+      return count;
+    };
+    expect(wallFacing(plain.mesh)).toBeGreaterThanOrEqual(10);
+    expect(wallFacing(result.mesh)).toBeLessThanOrEqual(4);
+  });
+
+  it('builds a valid result for a bevel wider than the cylinder is round, with or without Auto-limit', () => {
+    // Two neighbouring edges of the top rim of a 16-sided cylinder of radius 10,
+    // beveled 12 and 30 mm wide, Auto-limit off: the chain turns by 22.5° at the
+    // joint, and the inside of the sweep folded over itself (that limit only held
+    // for turns under 20° and with Auto-limit on), sending the two sweeps through
+    // each other.
+    const ring = Array.from({ length: 16 }, (_, i) => [10 * Math.cos((2 * Math.PI * i) / 16), 10 * Math.sin((2 * Math.PI * i) / 16)]);
+    const cylinder = extrudeProfile(ring, 20);
+    const table = buildTestEdgeTable(cylinder);
+    const top: number[] = [];
+    for (let e = 0; e < table.count; e++) {
+      const a = table.v[e * 2];
+      const b = table.v[e * 2 + 1];
+      if (table.convex[e] === 1 && Math.abs(cylinder.positions[a * 3 + 2] - 20) < 1e-3 && Math.abs(cylinder.positions[b * 3 + 2] - 20) < 1e-3) top.push(e);
+    }
+    expect(top.length).toBe(16);
+    const first = top[0];
+    const next = top.find((e) => e !== first && [table.v[e * 2], table.v[e * 2 + 1]].some((v) => v === table.v[first * 2] || v === table.v[first * 2 + 1]))!;
+    for (const width of [12, 30]) {
+      for (const clampOverlap of [false, true]) {
+        const raw = bevelMesh(cylinder, Uint32Array.from([first, next]), { ...PARAMS, width, segments: 2, profile: 0, clampOverlap }, undefined, { narrowing: false });
+        expect(raw.manifold, `width ${width}, Auto-limit ${clampOverlap}`).toBe(true);
+        expect(raw.selfIntersections, `width ${width}, Auto-limit ${clampOverlap}`).toBe(0);
+        expect(raw.insideFacing ?? 0, `width ${width}, Auto-limit ${clampOverlap}`).toBe(0);
+        expect(Math.max(...raw.appliedWidth), `width ${width}`).toBeLessThan(10);
+      }
+    }
+  });
+
+  it('narrows the whole bevel with Auto-limit off when the planner already held its edges down', () => {
+    // The narrower attempts scale the width each edge got. With Auto-limit off those
+    // caps were ignored, so a plan whose widths came from the planner's own limits
+    // repeated the same failing result at every factor.
+    const ring = Array.from({ length: 16 }, (_, i) => [10 * Math.cos((2 * Math.PI * i) / 16), 10 * Math.sin((2 * Math.PI * i) / 16)]);
+    const cylinder = extrudeProfile(ring, 20);
+    const rims = convexAtLeast(buildTestEdgeTable(cylinder), 20);
+    const result = bevelMesh(cylinder, rims, { ...PARAMS, width: 50, clampOverlap: false });
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+  });
+
+  it('never adds material outside the part: inside fillets of two boxes that meet in a narrow crack', () => {
+    // Two boxes turned 33° and −20° meet in a crack of 37° (the vertical concave
+    // edge, 143° dihedral) whose fillet reaches 2.4 mm along each wall. At its foot
+    // the fill ran on past the end of its faces, 8 mm of extension, and left a wedge
+    // 0.4 mm below the part. Material is only ever added inside the convex hull.
+    const lower = turnedAboutZ(extrudeProfile([[0, 0], [20, 0], [20, 12], [0, 12]], 10), 33);
+    const upper = turnedAboutZ(extrudeProfile([[4, -2], [16, -2], [16, 18], [4, 18]], 8), -20);
+    for (let i = 2; i < upper.positions.length; i += 3) upper.positions[i] += 2;
+    const part = unionMeshes(lower, upper);
+    const table = buildTestEdgeTable(part);
+    const concave: number[] = [];
+    for (let e = 0; e < table.count; e++) if (table.convex[e] === 0 && table.dihedral[e] >= 20) concave.push(e);
+    expect(concave.length).toBeGreaterThan(1);
+    const lo = [Infinity, Infinity, Infinity];
+    const hi = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < part.positions.length; i += 3) {
+      for (let k = 0; k < 3; k++) {
+        lo[k] = Math.min(lo[k], part.positions[i + k]);
+        hi[k] = Math.max(hi[k], part.positions[i + k]);
+      }
+    }
+    for (const width of [0.8, 1.5]) {
+      const result = bevelMesh(part, Uint32Array.from(concave), { ...PARAMS, width, clampOverlap: true }, undefined, { narrowing: false });
+      expect(result.manifold, `width ${width}`).toBe(true);
+      const out = result.mesh.positions;
+      for (let i = 0; i < out.length; i += 3) {
+        for (let k = 0; k < 3; k++) {
+          expect(out[i + k], `width ${width} vertex ${i / 3} axis ${k}`).toBeGreaterThan(lo[k] - 1e-3);
+          expect(out[i + k], `width ${width} vertex ${i / 3} axis ${k}`).toBeLessThan(hi[k] + 1e-3);
+        }
+      }
+    }
+  });
+
+  it('ends an inside fillet flush where it runs out through a wall at a slant', () => {
+    // A groove cut through a block at 20° to its sides: the fillet along the groove's
+    // floor and wall runs out through the left face obliquely. Its extension, cut by
+    // that face alone, left a wedge of material that reached past the block's far
+    // side (0.5 mm beyond it, and below its floor): the fill is cut to the part.
+    const block = extrudeProfile([[0, 0], [24, 0], [24, 24], [0, 24]], 12);
+    const turn = (20 * Math.PI) / 180;
+    const groove = [[0, 0], [10, 0], [10, 40], [0, 40]].map(([x, y]) => [x * Math.cos(turn) - y * Math.sin(turn) + 10, x * Math.sin(turn) + y * Math.cos(turn) - 4]);
+    const cutter = extrudeProfile(groove, 10);
+    for (let i = 2; i < cutter.positions.length; i += 3) cutter.positions[i] += 8;
+    const part = subtractMeshes(block, cutter);
+    const table = buildTestEdgeTable(part);
+    // the floor edge that ends on the left face (x = 0)
+    let floorEdge = -1;
+    for (let e = 0; e < table.count; e++) {
+      if (table.convex[e] !== 0 || Math.abs(table.dihedral[e] - 90) > 1 || !(table.length[e] > 20)) continue;
+      const ends = [table.v[e * 2], table.v[e * 2 + 1]];
+      if (ends.some((v) => Math.abs(part.positions[v * 3]) < 1e-3)) floorEdge = e;
+    }
+    expect(floorEdge).toBeGreaterThanOrEqual(0);
+    const result = bevelMesh(part, Uint32Array.from([floorEdge]), { ...PARAMS, width: 0.36, clampOverlap: true }, undefined, { narrowing: false });
+    expect(result.manifold).toBe(true);
+    const out = result.mesh.positions;
+    for (let i = 0; i < out.length; i += 3) {
+      const at = Array.from(out.slice(i, i + 3)).map((v) => v.toFixed(2));
+      expect(out[i], `vertex ${i / 3} at ${at}`).toBeGreaterThan(-1e-3);
+      expect(out[i + 1], `vertex ${i / 3} at ${at}`).toBeLessThan(24 + 1e-3);
+      expect(out[i + 2], `vertex ${i / 3} at ${at}`).toBeGreaterThan(-1e-3);
+    }
+  });
+
+  it('runs an inside fillet out through the front of a slanted groove without a notch', () => {
+    // The groove's fillet runs out through the front face at 20°. Held back by a
+    // plane through the wall's end line, it stopped a fifth of a millimetre short
+    // of the floor and ended in a step, and the rounded rims around it tore.
+    const block = extrudeProfile([[0, 0], [24, 0], [24, 24], [0, 24]], 12);
+    const turn = (20 * Math.PI) / 180;
+    const groove = [[0, 0], [10, 0], [10, 40], [0, 40]].map(([x, y]) => [x * Math.cos(turn) - y * Math.sin(turn) + 10, x * Math.sin(turn) + y * Math.cos(turn) - 4]);
+    const cutter = extrudeProfile(groove, 10);
+    for (let i = 2; i < cutter.positions.length; i += 3) cutter.positions[i] += 8;
+    const part = subtractMeshes(block, cutter);
+    const table = buildTestEdgeTable(part);
+    // the groove's front face is y = 0; its floor-wall edge starts on it
+    let floorEdge = -1;
+    for (let e = 0; e < table.count; e++) {
+      if (table.convex[e] !== 0 || Math.abs(table.dihedral[e] - 90) > 1 || !(table.length[e] > 20)) continue;
+      const ends = [table.v[e * 2], table.v[e * 2 + 1]];
+      if (ends.some((v) => Math.abs(part.positions[v * 3 + 1]) < 1e-3 && part.positions[v * 3] < 12)) floorEdge = e;
+    }
+    expect(floorEdge).toBeGreaterThanOrEqual(0);
+    const width = 1.2;
+    const result = bevelMesh(part, Uint32Array.from([floorEdge]), { ...PARAMS, width, segments: 8, clampOverlap: false }, undefined, { narrowing: false });
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    // On the front face (y = 0) the fillet's section is an arc from the wall
+    // (x = 8.54) to the floor (z = 8): its profile reaches both, with no vertical
+    // step between the arc and the floor.
+    const p = result.mesh.positions;
+    let farthest = [-Infinity, 0, 0];
+    for (let i = 0; i < p.length; i += 3) {
+      if (Math.abs(p[i + 1]) > 1e-3 || p[i] < 8.5 || p[i] > 11 || p[i + 2] < 7.99 || p[i + 2] > 9.5) continue;
+      if (p[i] > farthest[0]) farthest = [p[i], p[i + 1], p[i + 2]];
+    }
+    // the arc ends tangent to the floor, a fillet width (stretched by the slant) from the wall
+    expect(farthest[0]).toBeGreaterThan(8.54 + 0.95 * width);
+    expect(farthest[2]).toBeLessThan(8.0 + 1e-3);
+  });
+
+  it('rounds the arc a fillet leaves on a face it runs out through at 45° with a rolling ball, smoothly', () => {
+    // A groove cut across a block at 45°: its fillet runs out through the front face, and
+    // the rims on either side of the fillet's arc meet it in a wedge of 45° to 90°. The
+    // ball rounding that edge touches the fillet 1.2 to 2.9 radii from it, past the facet
+    // the edge is on, so a chain of sweeps along the facets dug a ledge into the floor and
+    // left a jagged boundary (12 mm of steep creases here); the ball is rolled over the
+    // fillet's whole profile instead.
+    const block = extrudeProfile([[0, 0], [24, 0], [24, 24], [0, 24]], 12);
+    const turn = Math.PI / 4;
+    const groove = [[0, 0], [10, 0], [10, 40], [0, 40]].map(([x, y]) => [x * Math.cos(turn) - y * Math.sin(turn) + 14, x * Math.sin(turn) + y * Math.cos(turn) - 2]);
+    const cutter = extrudeProfile(groove, 10);
+    for (let i = 2; i < cutter.positions.length; i += 3) cutter.positions[i] += 8;
+    const part = subtractMeshes(block, cutter);
+    const table = buildTestEdgeTable(part);
+    // the three edges that meet at the groove's front corner (12, 0, 8)
+    const at = (v: number) => [part.positions[v * 3], part.positions[v * 3 + 1], part.positions[v * 3 + 2]];
+    const corner = (v: number) => Math.hypot(at(v)[0] - 12, at(v)[1], at(v)[2] - 8) < 1e-3;
+    const edges: number[] = [];
+    for (let e = 0; e < table.count; e++) {
+      if (table.dihedral[e] < 20) continue;
+      if (corner(table.v[e * 2]) || corner(table.v[e * 2 + 1])) edges.push(e);
+    }
+    expect(edges.length).toBe(3);
+    /** length of the edges where two bevel triangles meet at more than 60° */
+    const creases = (result: ReturnType<typeof bevelMesh>): number => {
+      const { positions: q, indices: idx } = result.mesh;
+      const bevel = result.bevelFaces!;
+      const normal = (t: number) => {
+        const v = [0, 1, 2].map((k) => [0, 1, 2].map((j) => q[idx[t * 3 + k] * 3 + j]));
+        const a = [0, 1, 2].map((j) => v[1][j] - v[0][j]);
+        const b = [0, 1, 2].map((j) => v[2][j] - v[0][j]);
+        const c = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+        const l = Math.hypot(c[0], c[1], c[2]);
+        return { n: c.map((x) => x / (l || 1)), area: l / 2 };
+      };
+      const owners = new Map<string, number[]>();
+      for (let t = 0; t < idx.length / 3; t++) {
+        for (let k = 0; k < 3; k++) {
+          const a = idx[t * 3 + k];
+          const b = idx[t * 3 + ((k + 1) % 3)];
+          const key = a < b ? `${a}_${b}` : `${b}_${a}`;
+          const list = owners.get(key);
+          if (list) list.push(t);
+          else owners.set(key, [t]);
+        }
+      }
+      let total = 0;
+      for (const [key, tris] of owners) {
+        if (tris.length !== 2 || !bevel[tris[0]] || !bevel[tris[1]]) continue;
+        const x = normal(tris[0]);
+        const y = normal(tris[1]);
+        if (Math.min(x.area, y.area) < 1e-3) continue;
+        const cos = x.n[0] * y.n[0] + x.n[1] * y.n[1] + x.n[2] * y.n[2];
+        if (cos > Math.cos((60 * Math.PI) / 180)) continue;
+        const [a, b] = key.split('_').map(Number);
+        total += Math.hypot(q[a * 3] - q[b * 3], q[a * 3 + 1] - q[b * 3 + 1], q[a * 3 + 2] - q[b * 3 + 2]);
+      }
+      return total;
+    };
+    const params = { ...PARAMS, width: 1.2, segments: 8, clampOverlap: false };
+    const chain = bevelMesh(part, Uint32Array.from(edges), params, undefined, { narrowing: false, rimCanal: false });
+    const ball = bevelMesh(part, Uint32Array.from(edges), params, undefined, { narrowing: false });
+    expect(chain.rimArcs).toBe(0);
+    expect(ball.rimArcs).toBe(1);
+    expect(ball.manifold).toBe(true);
+    expect(ball.selfIntersections).toBe(0);
+    expect(ball.insideFacing ?? 0).toBe(0);
+    expect(creases(ball)).toBeLessThan(0.6 * creases(chain));
+    // and it takes what the arc's rim takes, no more: about the volume of the chain's
+    expect(Math.abs(ball.volumeAfter - chain.volumeAfter)).toBeLessThan(0.002 * ball.volumeBefore);
   });
 
   it('writes binary STL in millimetres without recentring', () => {

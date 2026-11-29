@@ -15,23 +15,43 @@
  *   3. concave sweeps/blends (inside fillets) are unioned with the base, then
  *      the convex ones are unioned and subtracted
  *   4. zero-volume fragments are dropped, the result is welded at 1e-3 mm and
- *      validated; on failure it is retried once with a 1e-4 mm arc inset
+ *      validated; on failure it is retried with the arcs pulled in by 1e-4 mm, then 2e-3 mm
  *
  * Units are millimetres. Nothing is rescaled or recentred.
  */
 import Module from 'manifold-3d';
 import type { ErrorStatus, Manifold, ManifoldToplevel } from 'manifold-3d';
 import { computeBasicMeta } from '../meta';
-import type { BevelParams, BevelResult, MeshData, MeshWarning } from '../types';
+import type { BevelParams, BevelResult, MeshData, MeshWarning, Vec3 } from '../types';
 import { buildBvh, type TriangleBvh } from './bvh';
-import { BAND, linkChains, planBevel, type PlannedSweep } from './plan';
+import { BAND, linkChains, planBevel, type PlannedSweep, type PlannedWrap } from './plan';
 import { countSelfIntersections } from './selfIntersection';
-import { buildChainSweep, buildVertexBlend, keepBelow } from './sweep';
+import { countInsideFacingFast } from './insideFacing';
+import { stitchSteps } from './stitch';
+import {
+  add,
+  buildChainSweep,
+  canalCutter,
+  buildVertexBlend,
+  buildWrap,
+  cross,
+  dot,
+  footprintFactor,
+  keepBelow,
+  len,
+  sectionRing,
+  sub,
+  unit,
+  type SweepSpec,
+} from './sweep';
 import { buildTopology, type MeshTopology } from './topology';
 
 const KERNEL_NAME = 'manifold-3d 3.5.5';
 const WELD_TOLERANCE = 1e-3;
-const RETRY_INSET = 1e-4;
+/** Arc insets (mm) tried, in turn, when a result has crossings or is not watertight. */
+const RETRY_INSETS = [1e-4, 2e-3];
+/** Angle at which a cutter's band feet lean along the faces (see `section` in sweep.ts). */
+const LEAD_TILT = (20 * Math.PI) / 180;
 /**
  * faceID stamped on every base triangle. Manifold keeps faceIDs through
  * booleans, so a triangle that still carries this value after the subtract is
@@ -81,7 +101,39 @@ export interface BevelKernelOptions {
   corners?: boolean;
   /** Override the corner cut resolution (8..12; the sphere doubles it). */
   cornerSegments?: number;
+  /** Receives every cutter solid as it is built (diagnostics only). */
+  onCutter?: (label: string, solid: Manifold) => void;
+  /**
+   * Set false to report a result that still crosses itself after the retries
+   * as it is, instead of trying the whole bevel a little narrower (the stress
+   * harness measures the kernel without this safety net).
+   */
+  narrowing?: boolean;
+  /** Set false to skip the retries with the arcs pulled in (the narrower attempts do: they are only worth a clean first try). */
+  retries?: boolean;
+  /**
+   * Apply `maxWidth` even with Auto-limit off. The narrower attempts need it: what
+   * they narrow is the width each edge got, which the planner limits by itself
+   * (room for corner blends, folds of a chain) whatever the Auto-limit setting.
+   */
+  capsAlways?: boolean;
+  /** Set false to round the arc an inside fillet leaves on a face with a chain of facet sweeps, not a rolling ball (see CanalSpec in sweep.ts). */
+  rimCanal?: boolean;
+  /** Set false to keep the hairline steps between cutter surfaces (see stitch.ts); diagnostics only. */
+  stitch?: boolean;
 }
+
+/** How much narrower the whole bevel is tried when the full width still crosses itself. */
+const NARROWER = [0.97, 0.6, 0.4, 0.2];
+/**
+ * A rolling-ball rim (see CanalSpec in sweep.ts) is only used on parts of up to this many
+ * triangles. Its result is trusted only because it is checked for crossings and inward-facing
+ * triangles, and those checks stop at 20 000 triangles; the rim adds a few thousand.
+ */
+const RIM_CANAL_MAX_TRIANGLES = 12_000;
+/** The narrower attempts stop once they would take the whole bevel past this (a live preview must stay responsive). */
+
+const NARROW_BUDGET_MS = 2500;
 
 /**
  * `BevelResult` plus the validation facts the worker and inspector need.
@@ -99,6 +151,12 @@ export interface BevelKernelResult extends BevelResult {
   endTapers?: Uint8Array;
   /** vertex blends (rounded corners) in the result */
   corners?: number;
+  /** triangles whose front faces into the part (0 unless a membrane was left; not counted above 20 000 triangles) */
+  insideFacing?: number;
+  /** edges collapsed to close hairline steps between cutter surfaces (see stitch.ts) */
+  stitched?: number;
+  /** arcs an inside fillet leaves on a face it runs out through that are rounded by a rolling ball, not a chain of facet sweeps */
+  rimArcs?: number;
 }
 
 // --- cached per-mesh topology and base solid --------------------------------
@@ -110,6 +168,8 @@ interface CachedMesh {
   baseStatus: ErrorStatus;
   baseVolume: number;
   baseShells: number | null;
+  /** the convex hull of the part (its bounding box when it has very many vertices), a hair larger */
+  hull: Manifold | null;
 }
 
 const cache = new WeakMap<MeshData, CachedMesh>();
@@ -117,12 +177,11 @@ const cache = new WeakMap<MeshData, CachedMesh>();
 function topologyFor(mesh: MeshData): CachedMesh {
   const hit = cache.get(mesh);
   if (hit) return hit;
-  const instance = requireWasm();
   const topo = buildTopology(mesh);
   const base = meshToManifold(mesh, BASE_FACE_ID);
   const baseStatus = safeStatus(base);
   const baseVolume = safeVolume(base);
-  const entry: CachedMesh = { topo, bvh: null, base, baseStatus, baseVolume, baseShells: null };
+  const entry: CachedMesh = { topo, bvh: null, base, baseStatus, baseVolume, baseShells: null, hull: null };
   cache.set(mesh, entry);
   return entry;
 }
@@ -130,6 +189,43 @@ function topologyFor(mesh: MeshData): CachedMesh {
 function bvhFor(cached: CachedMesh, mesh: MeshData): TriangleBvh {
   if (!cached.bvh) cached.bvh = buildBvh(mesh);
   return cached.bvh;
+}
+
+/**
+ * What an inside fillet may fill: material is only ever added in the concave
+ * corners of the part, which lie inside its convex hull. A fill that ran on past
+ * the end of its faces (twisted boxes meeting in a crack of 37°: 8 mm of
+ * extension, a wedge reaching 0.4 mm below the part) is cut back to it.
+ */
+function hullFor(cached: CachedMesh, mesh: MeshData, instance: ManifoldToplevel): Manifold {
+  if (cached.hull) return cached.hull;
+  const p = mesh.positions;
+  const n = p.length / 3;
+  const c = [0, 0, 0];
+  const lo = [Infinity, Infinity, Infinity];
+  const hi = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < n; i++) {
+    for (let k = 0; k < 3; k++) {
+      c[k] += p[i * 3 + k] / n;
+      lo[k] = Math.min(lo[k], p[i * 3 + k]);
+      hi[k] = Math.max(hi[k], p[i * 3 + k]);
+    }
+  }
+  const radius = Math.max(1e-6, Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / 2);
+  const grow = 1 + 1e-3 / radius;
+  let hull: Manifold;
+  if (n <= 20_000) {
+    const points: Vec3[] = [];
+    for (let i = 0; i < n; i++) points.push([p[i * 3], p[i * 3 + 1], p[i * 3 + 2]]);
+    const raw = instance.Manifold.hull(points);
+    hull = raw.translate([-c[0], -c[1], -c[2]]).scale([grow, grow, grow]).translate([c[0], c[1], c[2]]);
+    raw.delete();
+  } else {
+    const m = 1e-3;
+    hull = instance.Manifold.cube([hi[0] - lo[0] + 2 * m, hi[1] - lo[1] + 2 * m, hi[2] - lo[2] + 2 * m], false).translate([lo[0] - m, lo[1] - m, lo[2] - m]);
+  }
+  cached.hull = hull;
+  return hull;
 }
 
 function baseShells(cached: CachedMesh): number {
@@ -196,6 +292,21 @@ export function meshToManifold(mesh: MeshData, faceId?: number): Manifold {
   } catch {
     // The Mesh wrapper is only the input; Manifold owns its own copy.
     throw new Error('The mesh could not be converted to a solid.');
+  }
+}
+
+/**
+ * Release a Manifold's WASM memory now. The JS wrappers are finalized by the
+ * garbage collector, but it cannot see the WASM heap growing: a run of heavy
+ * previews (many segments, large corners) fills the heap before the collector
+ * gets around to it. Results are lazy CSG nodes holding their operands, so
+ * freeing an operand's handle is safe.
+ */
+function free(manifold: Manifold | null | undefined): void {
+  try {
+    manifold?.delete();
+  } catch {
+    // already released
   }
 }
 
@@ -372,12 +483,18 @@ interface CleanupResult {
   volume: number;
   droppedComponents: number;
   weldedVerts: number;
+  /** edges collapsed to close hairline steps between cutter surfaces */
+  stitched?: number;
   ok: boolean;
 }
 
 interface Attempt extends CleanupResult {
   /** self-intersecting triangle pairs, computed on demand */
   crossings?: number;
+  /** triangles whose front faces into the part, computed on demand */
+  inside?: number;
+  /** centroids of the triangles that cross, with `crossings` */
+  crossingPoints?: Vec3[];
   buildMs: number;
   booleanMs: number;
   failedSolids: number;
@@ -386,7 +503,7 @@ interface Attempt extends CleanupResult {
 }
 
 /** Drop zero-volume fragments, weld at 1e-3 and rebuild the Manifold. */
-function cleanup(raw: Manifold, baseVolume: number, instance: ManifoldToplevel): CleanupResult {
+function cleanup(raw: Manifold, baseVolume: number, instance: ManifoldToplevel, stitchStep = 0): CleanupResult {
   const parts = raw.decompose();
   const eps = Math.max(1e-9, Math.abs(baseVolume) * 1e-9);
   const keep: Manifold[] = [];
@@ -428,7 +545,49 @@ function cleanup(raw: Manifold, baseVolume: number, instance: ManifoldToplevel):
   }
 
   if (rebuilt && safeStatus(rebuilt) === 'NoError') {
-    const final = manifoldToMeshWithFaces(rebuilt);
+    let final = manifoldToMeshWithFaces(rebuilt);
+    let stitched = 0;
+    // Close the hairline steps between cutter surfaces (see stitch.ts). The result
+    // must stay a valid solid whose volume moves by a few percent of what the bevel
+    // changed at most, or the plain one is kept.
+    if (stitchStep > 0 && final.faceIds) {
+      const mask = bevelMask(final.faceIds, final.mesh.indices.length / 3);
+      const closed = mask ? stitchSteps(final.mesh.positions, final.mesh.indices, mask, stitchStep) : null;
+      if (closed) {
+        const ids = new Uint32Array(closed.indices.length / 3);
+        let n = 0;
+        for (let t = 0; t < closed.keep.length; t++) if (closed.keep[t]) ids[n++] = final.faceIds[t];
+        let trial: Manifold | null = null;
+        try {
+          trial = new instance.Manifold(
+            new instance.Mesh({ numProp: 3, vertProperties: closed.positions, triVerts: closed.indices, faceID: ids }),
+          );
+        } catch {
+          trial = null;
+        }
+        const volume = safeVolume(rebuilt);
+        let accepted =
+          trial !== null &&
+          safeStatus(trial) === 'NoError' &&
+          Math.abs(safeVolume(trial) - volume) <= Math.max(0.05 * Math.abs(baseVolume - volume), 1e-6 * volume);
+        let stitchedMesh: ReturnType<typeof manifoldToMeshWithFaces> | null = null;
+        if (accepted && trial) {
+          stitchedMesh = manifoldToMeshWithFaces(trial);
+          // It must not leave the result worse: a collapse can bring two surfaces
+          // together enough to cross, or leave a triangle facing into the part. (The
+          // same checks as on the result, which skip the very large ones.)
+          const defects = (m: MeshData): number =>
+            m.indices.length / 3 > 20_000 ? 0 : countSelfIntersections(m) + countInsideFacingFast(m);
+          if (defects(stitchedMesh.mesh) > 0 && defects(stitchedMesh.mesh) > defects(final.mesh)) accepted = false;
+        }
+        if (accepted && trial && stitchedMesh) {
+          free(rebuilt);
+          rebuilt = trial;
+          final = stitchedMesh;
+          stitched = closed.collapsed;
+        } else free(trial);
+      }
+    }
     return {
       manifold: rebuilt,
       mesh: final.mesh,
@@ -438,6 +597,7 @@ function cleanup(raw: Manifold, baseVolume: number, instance: ManifoldToplevel):
       volume: safeVolume(rebuilt),
       droppedComponents: parts.length - keep.length,
       weldedVerts,
+      stitched,
       ok: true,
     };
   }
@@ -477,6 +637,65 @@ export function bevelMesh(
   options: BevelKernelOptions = {},
 ): BevelKernelResult {
   const started = now();
+  const first = bevelOnce(mesh, edgeIds, params, maxWidth, options);
+  if ((first.manifold && first.selfIntersections === 0) || options.narrowing === false) return first;
+  const attempt = now() - started;
+  if (!(params.width > 0) || first.warnings.some((w) => w.code === 'bevel.boolean')) return first;
+  // A corner that still crosses itself after the retries often does not at a
+  // slightly different width (a rounding that grazes a crease just so). Offer
+  // that instead of a result that cannot be exported.
+  let top = 0;
+  for (const e of edgeIds) top = Math.max(top, e);
+  const narrower = (factor: number): BevelKernelResult | null => {
+    const width = params.width * factor;
+    // Auto-limit may already hold an edge below the requested width, so the
+    // width the first pass applied is scaled too (0.98 is the factor the cap gets).
+    const caps = new Float32Array(top + 1).fill(Infinity);
+    if (maxWidth) for (let e = 0; e <= top && e < maxWidth.length; e++) if (Number.isFinite(maxWidth[e])) caps[e] = maxWidth[e];
+    edgeIds.forEach((e, i) => {
+      const applied = first.appliedWidth[i];
+      if (applied > 0) caps[e] = Math.min(caps[e], (applied * factor) / 0.98);
+    });
+    const next = bevelOnce(mesh, edgeIds, { ...params, width }, caps, { ...options, retries: false, capsAlways: true });
+    if (!next.manifold || (next.selfIntersections ?? 0) > 0 || next.warnings.some((w) => w.severity === 'error')) return null;
+    // What the widest edge got: the plan holds edges below the request by itself
+    // (room for corner blends, folds of a chain), so the request scaled is not it.
+    let widest = 0;
+    for (const w of next.appliedWidth) widest = Math.max(widest, w);
+    next.warnings.push({
+      code: 'bevel.narrowed',
+      severity: 'info',
+      message: `A corner crossed itself at ${formatMm(params.width)} mm, so the whole bevel is ${formatMm(Math.min(width, widest || width))} mm instead.`,
+    });
+    return next;
+  };
+  const affordable = () => now() - started + attempt <= NARROW_BUDGET_MS;
+  // A small step first (the crossing often is not there at a slightly different
+  // width), then bigger ones; once one works, one try between it and the last
+  // that did not, so the width stays as close to the request as the budget allows.
+  let failed = 1;
+  for (const factor of NARROWER) {
+    if (!affordable()) break;
+    const next = narrower(factor);
+    if (!next) {
+      failed = factor;
+      continue;
+    }
+    const mid = (failed + factor) / 2;
+    if (failed - factor > 0.12 && affordable()) return narrower(mid) ?? next;
+    return next;
+  }
+  return first;
+}
+
+function bevelOnce(
+  mesh: MeshData,
+  edgeIds: Uint32Array,
+  params: BevelParams,
+  maxWidth?: Float32Array,
+  options: BevelKernelOptions = {},
+): BevelKernelResult {
+  const started = now();
   const instance = requireWasm();
   const cached = topologyFor(mesh);
   const topo = cached.topo;
@@ -488,7 +707,7 @@ export function bevelMesh(
   const segments = clampInt(params.segments, 1, 12);
   const profile = Number.isFinite(params.profile) ? Math.max(0, Math.min(1, params.profile)) : 0.5;
   const wantCorners = options.corners !== false;
-  const sphereSegments = clampInt(options.cornerSegments ?? segments * 4, 12, 32);
+  const sphereSegments = clampInt(options.cornerSegments ?? segments * 4, 12, 48);
 
   if (!(requested > 1e-9)) {
     warnings.push({
@@ -500,6 +719,7 @@ export function bevelMesh(
   }
 
   const bvh = params.clampOverlap ? bvhFor(cached, mesh) : null;
+  const rimCanal = options.rimCanal !== false && mesh.indices.length / 3 <= RIM_CANAL_MAX_TRIANGLES;
   const plan = planBevel(
     mesh,
     topo,
@@ -508,11 +728,12 @@ export function bevelMesh(
     requested,
     bvh,
     options.taper ?? 'auto',
-    params.clampOverlap ? maxWidth : undefined,
+    params.clampOverlap || options.capsAlways ? maxWidth : undefined,
+    rimCanal,
   );
   if (!wantCorners) plan.blends.length = 0;
   const { appliedWidth } = plan;
-  const chains = linkChains(plan.sweeps);
+  let chains = linkChains(plan.sweeps);
 
   const concaveCount = plan.sweeps.filter((s) => s.concave).length;
   if (concaveCount > 0) {
@@ -572,20 +793,47 @@ export function bevelMesh(
     return emptyResult(mesh, cached, appliedWidth, warnings, started);
   }
 
+  // The tallest step between two cutter surfaces that is closed in the result
+  // (see stitch.ts): a few hundredths of a millimetre, in proportion to the width.
+  let widestApplied = 0;
+  for (const w of appliedWidth) widestApplied = Math.max(widestApplied, w);
+  const stitchStep = options.stitch === false ? 0 : Math.min(0.1, 0.04 * widestApplied);
+
+  // The feet of the cutters lean along the faces; the first retry gives that up.
+  let lead = LEAD_TILT;
+  // Chains (by their edge ids) whose feet do not lean, when only they gave trouble.
+  const leanOff = new Set<string>();
+  const chainKey = (chain: PlannedSweep[]) => chain.map((sweep) => sweep.edge).join('>');
   // --- one boolean attempt -------------------------------------------------
   const attempt = (inset: number): Attempt => {
+    const owned: Manifold[] = [];
+    try {
+      return attemptBody(inset, owned);
+    } finally {
+      for (const m of owned) free(m);
+    }
+  };
+  const attemptBody = (inset: number, owned: Manifold[]): Attempt => {
     const buildStart = now();
     const cutSolids: Manifold[] = [];
     const fillSolids: Manifold[] = [];
+    const lateFills: Manifold[] = [];
     let failedSolids = 0;
     let failedCorners = 0;
 
     for (const chain of chains) {
-      const solid = buildPlannedChain(chain, segments, profile, inset);
+      const solid = buildPlannedChain(chain, segments, profile, inset, chain[0].concave || leanOff.has(chainKey(chain)) ? 0 : lead);
+      if (solid?.isEmpty()) {
+        // trimmed away entirely (an edge shorter than the corner blends and walls
+        // at its ends leave of it): it contributes nothing, which is not a failure
+        free(solid);
+        continue;
+      }
       if (!solid) {
         failedSolids += chain.length;
         continue;
       }
+      options.onCutter?.(`chain ${chain.map((s) => s.edge).join('>')}`, solid);
       (chain[0].concave ? fillSolids : cutSolids).push(solid);
     }
 
@@ -601,31 +849,122 @@ export function bevelMesh(
             blend.concave,
             sphereSegments,
             inset,
+            BAND,
           )?.solid ?? null;
       } catch {
         solid = null;
       }
-      if (solid) (blend.concave ? fillSolids : cutSolids).push(solid);
-      else failedCorners++;
+      if (solid) {
+        options.onCutter?.(`blend ${blend.node}`, solid);
+        (blend.concave ? fillSolids : cutSolids).push(solid);
+      } else failedCorners++;
+    }
+
+    // The rims round the arcs that inside fillets leave on the faces they run out
+    // through at a slant: the steps of the cut-away part together, less the ball.
+    for (const rimArc of plan.rimArcs) {
+      let solid: Manifold | null = null;
+      const temporaries: Manifold[] = [];
+      try {
+        const built = canalCutter({ ...rimArc, segments, profileShape: profile, band: BAND, inset });
+        if (built) {
+          const blocks: Manifold[] = [];
+          for (const piece of built.pieces) {
+            let block = instance.Manifold.cube([piece.size, piece.size, piece.size], true).translate(piece.centre);
+            for (const plane of piece.planes) {
+              const next = keepBelow(block, plane.n, plane.c);
+              free(block);
+              block = next;
+            }
+            blocks.push(block);
+            temporaries.push(block);
+          }
+          const cut = instance.Manifold.union(blocks);
+          temporaries.push(cut);
+          const hulls = built.ball.map((points) => instance.Manifold.hull(points));
+          temporaries.push(...hulls);
+          const ball = instance.Manifold.union(hulls);
+          temporaries.push(ball);
+          solid = cut.subtract(ball);
+        }
+      } catch {
+        solid = null;
+      } finally {
+        for (const temporary of temporaries) free(temporary);
+      }
+      if (solid && !solid.isEmpty()) {
+        options.onCutter?.(`rim ${rimArc.node}`, solid);
+        cutSolids.push(solid);
+      } else {
+        free(solid);
+        failedCorners++;
+      }
+    }
+
+    // Beveled rims that turn a reflex corner are carried round it by a revolved
+    // section instead of meeting in a mitre.
+    for (const wrap of plan.wraps) {
+      const solid = buildPlannedWrap(wrap, segments, profile, inset, wrap.concave ? 0 : lead);
+      if (solid) {
+        options.onCutter?.(`wrap ${wrap.node}`, solid);
+        // A fillet round an outside corner is added after the cuts: the rounding
+        // of that corner edge removes the very corner the fillet fills.
+        (wrap.concave ? lateFills : cutSolids).push(solid);
+      } else failedCorners++;
     }
 
     const buildMs = now() - buildStart;
     const booleanStart = now();
 
-    let raw: Manifold;
-    try {
+    owned.push(...cutSolids, ...fillSolids, ...lateFills);
+    const combine = (): Manifold => {
       // Inside fillets first, then the outside cuts.
       let working = base;
       if (fillSolids.length > 0) {
         const fill = fillSolids.length === 1 ? fillSolids[0] : instance.Manifold.union(fillSolids);
-        working = working.add(fill);
+        if (fill !== fillSolids[0]) owned.push(fill);
+        const inside = fill.intersect(hullFor(cached, mesh, instance));
+        owned.push(inside);
+        working = working.add(inside);
       }
       if (cutSolids.length > 0) {
         const cut = cutSolids.length === 1 ? cutSolids[0] : instance.Manifold.union(cutSolids);
+        if (cut !== cutSolids[0]) owned.push(cut);
+        const added = working;
         working = working.subtract(cut);
+        if (added !== base) owned.push(added);
       }
-      raw = working;
-      void raw.numTri(); // force the deferred CSG tree inside the timed region
+      if (lateFills.length > 0) {
+        const late = lateFills.length === 1 ? lateFills[0] : instance.Manifold.union(lateFills);
+        if (late !== lateFills[0]) owned.push(late);
+        const lateInside = late.intersect(hullFor(cached, mesh, instance));
+        owned.push(lateInside);
+        const cutDone = working;
+        working = working.add(lateInside);
+        if (cutDone !== base) owned.push(cutDone);
+      }
+      void working.numTri(); // force the deferred CSG tree inside the timed region
+      return working;
+    };
+    let raw: Manifold;
+    try {
+      raw = combine();
+      if (safeStatus(raw) !== 'NoError') {
+        // One cutter that is not a valid solid (a trim at a degenerate angle can
+        // leave non-finite vertices) fails the whole boolean. Leave it out and
+        // try again, so the rest of the bevel still comes out.
+        const bad = (list: Manifold[]) => list.filter((m) => safeStatus(m) !== 'NoError');
+        const badCuts = bad(cutSolids);
+        const badFills = bad(fillSolids);
+        const badLate = bad(lateFills);
+        if (badCuts.length + badFills.length + badLate.length > 0) {
+          for (const m of badCuts) cutSolids.splice(cutSolids.indexOf(m), 1);
+          for (const m of badFills) fillSolids.splice(fillSolids.indexOf(m), 1);
+          for (const m of badLate) lateFills.splice(lateFills.indexOf(m), 1);
+          failedSolids += badCuts.length + badFills.length + badLate.length;
+          raw = combine();
+        }
+      }
     } catch (error) {
       return {
         manifold: base,
@@ -673,7 +1012,7 @@ export function bevelMesh(
 
     let cleaned: CleanupResult;
     try {
-      cleaned = cleanup(raw, volumeBefore, instance);
+      cleaned = cleanup(raw, volumeBefore, instance, stitchStep);
     } catch (error) {
       let rawMesh: MeshData;
       try {
@@ -715,32 +1054,127 @@ export function bevelMesh(
   // (the O(n²) SAT pass would dominate a million-triangle export).
   const crossings = (a: Attempt): number => {
     if (!a.ok || a.mesh.indices.length / 3 > 20_000) return 0;
-    if (a.crossings === undefined) a.crossings = countSelfIntersections(a.mesh);
+    if (a.crossings === undefined) {
+      const points: Vec3[] = [];
+      const { positions: p, indices: idx } = a.mesh;
+      const centroid = (t: number): Vec3 => [
+        (p[idx[t * 3] * 3] + p[idx[t * 3 + 1] * 3] + p[idx[t * 3 + 2] * 3]) / 3,
+        (p[idx[t * 3] * 3 + 1] + p[idx[t * 3 + 1] * 3 + 1] + p[idx[t * 3 + 2] * 3 + 1]) / 3,
+        (p[idx[t * 3] * 3 + 2] + p[idx[t * 3 + 1] * 3 + 2] + p[idx[t * 3 + 2] * 3 + 2]) / 3,
+      ];
+      a.crossings = countSelfIntersections(a.mesh, (i, j) => points.push(centroid(i), centroid(j)));
+      a.crossingPoints = points;
+    }
     return a.crossings;
   };
+  // A membrane of base material left between two cutters, or a skin coplanar with
+  // a wall, is closed and does not cross anything, but its triangles face into the
+  // part. It is a defect to retry away like a crossing, though not one that blocks export.
+  const insideFacing = (a: Attempt): number => {
+    if (!a.ok || a.mesh.indices.length / 3 > 20_000) return 0;
+    if (a.inside === undefined) a.inside = countInsideFacingFast(a.mesh);
+    return a.inside;
+  };
+  const defects = (a: Attempt): number => crossings(a) + insideFacing(a);
   const first = attempt(0);
   buildMs += first.buildMs;
   booleanMs += first.booleanMs;
   let chosen = first;
 
-  if (!first.ok || crossings(first) > 0) {
+  // The rolling-ball rim is the more exact rim and the less tried: a result with
+  // any defect (or a rim that could not be built) is made again with the chain of
+  // facet sweeps, which is valid if rough at a steep slant.
+  if (plan.rimArcs.length > 0 && (!first.ok || first.failedCorners > 0 || first.mesh.indices.length / 3 > 20_000 || defects(first) > 0)) {
+    // (the base solid is cached and is what a failed boolean hands back: it is not ours to free)
+    if (first.manifold !== base) free(first.manifold);
+    return bevelOnce(mesh, edgeIds, params, maxWidth, { ...options, rimCanal: false });
+  }
+
+  // A cutter whose feet lean can leave a sliver of the part standing as a
+  // fragment of its own (a wedge the boolean split off). The result is valid, so
+  // nothing below would retry it; one attempt without the lean either has fewer
+  // shells or is dropped.
+  if (lead > 0 && first.ok && defects(first) === 0 && first.shells > baseShells(cached)) {
+    lead = 0;
+    const plain = attempt(0);
+    buildMs += plain.buildMs;
+    booleanMs += plain.booleanMs;
+    if (plain.ok && defects(plain) === 0 && plain.shells < first.shells) chosen = plain;
+    else lead = LEAD_TILT;
+  }
+
+  if (!first.ok || defects(first) > 0) {
     // A sub-micron coincidence between two solids is the usual cause; pulling
-    // every arc in by 1e-4 mm moves the contacts apart.
-    const second = attempt(RETRY_INSET);
-    buildMs += second.buildMs;
-    booleanMs += second.booleanMs;
+    // every arc in by a hair moves the contacts apart. 1e-4 mm clears the
+    // exact coincidences, 2e-3 mm the near ones that survive it.
     const score = (a: Attempt) =>
-      (a.ok ? 4 : a.status === 'NoError' ? 2 : 0) + (a.ok && crossings(a) === 0 ? 1 : 0);
-    const better =
-      score(second) > score(first) ||
-      (score(second) === score(first) && crossings(second) < crossings(first));
-    if (better) chosen = second;
-    warnings.push({
+      (a.ok ? 4 : a.status === 'NoError' ? 2 : 0) + (a.ok && defects(a) === 0 ? 1 : 0);
+    let tries = 0;
+    const tried: string[] = [];
+    // The cutters' feet lean along the faces so a bevel ends in a point on a curve
+    // cut into facets instead of a ledge (see `section` in sweep.ts). The wedge
+    // that leaves is a sliver the boolean sometimes cannot resolve, so the first
+    // retry gives it up: the ledge then stands as before, but the result is valid.
+    // A non-circular profile eases back to the circle next to a corner blend
+    // (see sweep.ts). That is what makes the corner smooth, but it also asks more
+    // of the boolean, so the next retry gives it up too: the corner then has a step
+    // between the profile and the sphere, as it used to, but it is valid.
+    const eased = plan.sweeps.some((sweep) => sweep.easeA || sweep.easeB);
+    for (const inset of options.retries === false ? [] : [-3, -2, -1, ...RETRY_INSETS]) {
+      if (chosen.ok && defects(chosen) === 0) break;
+      if (inset === -3) {
+        // Often only one chain's wedge is the trouble (a crossing right beside it).
+        // Giving up the lean there alone keeps the rest of the bevel free of ledges.
+        if (lead === 0 || !first.ok || crossings(first) === 0 || !first.crossingPoints) continue;
+        const near = (chain: PlannedSweep[]): boolean => {
+          const lo = [Infinity, Infinity, Infinity];
+          const hi = [-Infinity, -Infinity, -Infinity];
+          let radius = 0;
+          for (const sweep of chain) {
+            radius = Math.max(radius, sweep.radiusA, sweep.radiusB);
+            for (const v of [sweep.a, sweep.b]) {
+              for (let k = 0; k < 3; k++) {
+                lo[k] = Math.min(lo[k], v[k]);
+                hi[k] = Math.max(hi[k], v[k]);
+              }
+            }
+          }
+          const margin = 3 * radius;
+          return first.crossingPoints!.some((q) => q.every((x, k) => x >= lo[k] - margin && x <= hi[k] + margin));
+        };
+        const leaning = chains.filter((chain) => !chain[0].concave);
+        const culprits = leaning.filter(near);
+        if (culprits.length === 0 || culprits.length === leaning.length) continue;
+        for (const chain of culprits) leanOff.add(chainKey(chain));
+        tried.push(`without the leaning feet on ${culprits.length} of ${leaning.length} chains`);
+      } else if (inset === -2) {
+        if (lead === 0) continue;
+        lead = 0;
+        tried.push('without the leaning cutter feet');
+      } else if (inset < 0) {
+        if (!eased) continue;
+        for (const sweep of plan.sweeps) {
+          sweep.easeA = undefined;
+          sweep.easeB = undefined;
+        }
+        chains = linkChains(plan.sweeps);
+        tried.push('with plain corner profiles');
+      } else if (!tried.includes('with the arcs pulled in by a hair')) {
+        tried.push('with the arcs pulled in by a hair');
+      }
+      const next = attempt(Math.max(0, inset));
+      tries++;
+      buildMs += next.buildMs;
+      booleanMs += next.booleanMs;
+      const better =
+        score(next) > score(chosen) ||
+        (score(next) === score(chosen) && defects(next) < defects(chosen));
+      if (better) chosen = next;
+    }
+    if (tries > 0) warnings.push({
       code: 'bevel.retry',
       severity: 'info',
-      message: first.ok
-        ? 'The first result had crossing triangles; retried once with a 1e-4 mm arc inset.'
-        : 'The first result was not watertight; retried once with a 1e-4 mm arc inset.',
+      message: `The first result ${first.ok ? (crossings(first) > 0 ? 'had crossing triangles' : 'had triangles facing into the part') : 'was not watertight'}; retried ${tries === 1 ? 'once' : `${tries} times`}, ${tried.join(', then ')}.`,
     });
   }
 
@@ -811,6 +1245,14 @@ export function bevelMesh(
 
   const triangleCount = chosen.mesh.indices.length / 3;
   const selfIntersections = crossings(chosen);
+  const facingInside = insideFacing(chosen);
+  if (facingInside > 0) {
+    warnings.push({
+      code: 'bevel.insideFacing',
+      severity: 'warning',
+      message: `${facingInside} triangle${facingInside === 1 ? '' : 's'} of the result face into the part (a thin membrane between two bevels). Check the corners, or try a slightly different width.`,
+    });
+  }
   if (selfIntersections > 0) {
     warnings.push({
       code: 'bevel.selfIntersection',
@@ -836,6 +1278,9 @@ export function bevelMesh(
     volumeAfter: chosen.volume,
     manifold: chosen.ok,
     selfIntersections,
+    insideFacing: facingInside,
+    stitched: chosen.stitched ?? 0,
+    rimArcs: plan.rimArcs.length,
     bevelFaces: bevelMask(chosen.faceIds, triangleCount),
     endWidths: plan.endWidths,
     endTapers: plan.endTapers,
@@ -852,8 +1297,10 @@ function buildPlannedChain(
   segments: number,
   profile: number,
   inset: number,
+  lead: number,
 ): Manifold | null {
-  const make = (extended: boolean): Manifold | null => {
+  const loop = (chain as { closed?: boolean }).closed === true;
+  const make = (extended: boolean, closed = false): Manifold | null => {
     const raw = buildChainSweep(
       chain.map((sweep) => ({
         a: sweep.a,
@@ -865,13 +1312,17 @@ function buildPlannedChain(
         radiusB: sweep.radiusB,
         taperA: sweep.taperA,
         taperB: sweep.taperB,
+        easeA: sweep.easeA,
+        easeB: sweep.easeB,
         extendA: extended ? sweep.extendA : 0,
         extendB: extended ? sweep.extendB : 0,
         segments,
         profile,
         band: BAND,
         inset,
+        lead,
       })),
+      closed,
     );
     if (!raw) return null;
     let solid: Manifold;
@@ -885,21 +1336,49 @@ function buildPlannedChain(
     const tail = chain[chain.length - 1];
     if (chain.length === 1 && head.clipsA.length + head.clipsB.length > 0 && isShortSweep(head)) {
       // one short edge: whole-solid trims are exact and cheaper
-      for (const clip of [...head.clipsA, ...head.clipsB]) solid = keepBelow(solid, clip.n, clip.c);
+      for (const clip of [...head.clipsA, ...head.clipsB]) {
+        // A trim that leaves nothing leaves nothing: cutting an empty solid again
+        // reports NonFiniteVertex, which would count the sweep as unbuildable.
+        if (solid.isEmpty()) break;
+        solid = keepBelow(solid, clip.n, clip.c);
+      }
       return solid;
     }
     // Trim planes are infinite, but a long or curved chain may pass the plane
-    // of its other end far away. Each trim only acts near its own end.
-    for (const [clips, center, reach] of [
-      [head.clipsA, head.a, trimReach(head, 0)],
-      [tail.clipsB, tail.b, trimReach(tail, 1)],
+    // of its other end far away, or curl back until its own head faces that
+    // plane. Each trim therefore acts only inside a tube that follows the
+    // chain's first edges from its own end (see endRegion), never in a cube
+    // around the node: that cube grows with the width and, on a chain that
+    // wraps around (the hook's rounded end), swallowed the other end.
+    for (const [end, clips] of [
+      [0, head.clipsA],
+      [1, tail.clipsB],
     ] as const) {
-      for (const clip of clips) solid = trimNear(solid, clip.n, clip.c, center, reach);
+      if (clips.length === 0) continue;
+      const region = endRegion(chain, end);
+      for (const clip of clips) {
+        if (solid.isEmpty()) break;
+        const cut = region.trimByPlane([clip.n[0], clip.n[1], clip.n[2]], clip.c);
+        const before = solid;
+        solid = solid.subtract(cut);
+        free(cut);
+        free(before);
+      }
+      free(region);
     }
     return solid;
   };
   // Trims stay lazy: forcing each one here would evaluate the CSG tree per
   // chain. A trim that removes everything simply contributes nothing.
+  if (loop) {
+    // a closed loft needs no trims; if it cannot be built the loop is cut open
+    try {
+      const whole = make(false, true);
+      if (whole) return whole;
+    } catch {
+      // fall through to the open chain
+    }
+  }
   try {
     return make(true) ?? make(false);
   } catch {
@@ -908,6 +1387,44 @@ function buildPlannedChain(
     } catch {
       return null;
     }
+  }
+}
+
+/** The revolved cutter of one wrap: the first rim's section turned into the second's. */
+function buildPlannedWrap(
+  wrap: PlannedWrap,
+  segments: number,
+  profile: number,
+  inset: number,
+  lead: number,
+): Manifold | null {
+  const spec = (side: PlannedWrap['start']): SweepSpec => ({
+    a: side.origin,
+    b: add(side.origin, side.dir),
+    n1: side.n1,
+    n2: side.n2,
+    concave: wrap.concave,
+    radiusA: wrap.radius,
+    radiusB: wrap.radius,
+    taperA: 0,
+    taperB: 0,
+    extendA: 0,
+    extendB: 0,
+    segments,
+    profile,
+    band: BAND,
+    inset,
+    lead,
+  });
+  const from = sectionRing(spec(wrap.start));
+  const to = sectionRing(spec(wrap.end));
+  if (!from || !to) return null;
+  const raw = buildWrap(from, to, wrap.pivot, wrap.axis, wrap.angle, wrap.steps);
+  if (!raw) return null;
+  try {
+    return meshToManifold(raw);
+  } catch {
+    return null;
   }
 }
 
@@ -925,22 +1442,102 @@ function isShortSweep(sweep: PlannedSweep): boolean {
   return L < Math.min(trimReach(sweep, 0), trimReach(sweep, 1));
 }
 
-/** Remove { n·x > c } but only inside the cube of half-size `reach` at `center`. */
-function trimNear(
-  solid: Manifold,
-  n: readonly [number, number, number],
-  c: number,
-  center: readonly [number, number, number],
-  reach: number,
-): Manifold {
-  const instance = requireWasm();
-  const box = instance.Manifold.cube([2 * reach, 2 * reach, 2 * reach], true).translate([
-    center[0],
-    center[1],
-    center[2],
-  ]);
-  const beyond = box.trimByPlane([n[0], n[1], n[2]], c);
-  return solid.subtract(beyond);
+const MAX_REGION_BOXES = 32;
+
+/**
+ * The part of space where a chain end's trim planes may remove material: the
+ * extension stub past the end node plus the first edges of the chain, up to the
+ * depth the plane can reach into the body (`trimReach`). Each edge contributes a
+ * box along its own direction, so the region follows a curved chain and stays
+ * within about 1.5 footprints of it, instead of being a cube of ~9 radii that
+ * can contain the chain's far end.
+ */
+function endRegion(chain: PlannedSweep[], end: 0 | 1): Manifold {
+  const run =
+    end === 0
+      ? chain
+      : [...chain].reverse().map(
+          (s): PlannedSweep => ({
+            ...s,
+            a: s.b,
+            b: s.a,
+            radiusA: s.radiusB,
+            radiusB: s.radiusA,
+            taperA: s.taperB,
+            taperB: s.taperA,
+            extendA: s.extendB,
+            extendB: s.extendA,
+            clipsA: s.clipsB,
+            clipsB: s.clipsA,
+          }),
+        );
+  const depth = trimReach(run[0], 0);
+  const boxes: Manifold[] = [];
+  let travelled = 0;
+  for (let i = 0; i < run.length && travelled < depth && boxes.length < MAX_REGION_BOXES; i++) {
+    const s = run[i];
+    const ab = sub(s.b, s.a);
+    const L = len(ab);
+    if (!(L > 1e-9)) continue;
+    const d = unit(ab);
+    const r = Math.max(s.radiusA, s.radiusB);
+    const side = 3 * r * (footprintFactor(s.n1, s.n2) + BAND + 1);
+    const overlap = 0.5 * side;
+    const t0 = i === 0 ? -(s.extendA + overlap) : -overlap;
+    boxes.push(orientedBox(s.a, d, t0, Math.min(L, depth - travelled), side));
+    travelled += L;
+  }
+  if (boxes.length === 1) return boxes[0];
+  const region = requireWasm().Manifold.union(boxes);
+  for (const box of boxes) free(box);
+  return region;
+}
+
+/** Box along `d` from `t0` to `t1` past `origin`, `half` to either side. */
+function orientedBox(origin: Vec3, d: Vec3, t0: number, t1: number, half: number): Manifold {
+  const helper: Vec3 = Math.abs(d[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+  const e1 = unit(cross(d, helper));
+  const e2 = cross(d, e1);
+  const positions: number[] = [];
+  const center: Vec3 = [0, 0, 0];
+  for (const t of [t0, t1]) {
+    for (const s1 of [-1, 1]) {
+      for (const s2 of [-1, 1]) {
+        const p: Vec3 = [
+          origin[0] + d[0] * t + (e1[0] * s1 + e2[0] * s2) * half,
+          origin[1] + d[1] * t + (e1[1] * s1 + e2[1] * s2) * half,
+          origin[2] + d[2] * t + (e1[2] * s1 + e2[2] * s2) * half,
+        ];
+        positions.push(p[0], p[1], p[2]);
+        center[0] += p[0] / 8;
+        center[1] += p[1] / 8;
+        center[2] += p[2] / 8;
+      }
+    }
+  }
+  // vertex = (t index) * 4 + (s1 > 0) * 2 + (s2 > 0)
+  const faces = [
+    [0, 1, 3, 2],
+    [4, 6, 7, 5],
+    [0, 4, 5, 1],
+    [2, 3, 7, 6],
+    [0, 2, 6, 4],
+    [1, 5, 7, 3],
+  ];
+  const indices: number[] = [];
+  for (const [a, b, c, e] of faces) {
+    for (const tri of [
+      [a, b, c],
+      [a, c, e],
+    ]) {
+      const p = tri.map((v) => [positions[v * 3], positions[v * 3 + 1], positions[v * 3 + 2]] as Vec3);
+      const n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+      // wind every face outwards, whatever the axes' handedness
+      if (dot(n, sub(p[0], center)) < 0) indices.push(tri[0], tri[2], tri[1]);
+      else indices.push(tri[0], tri[1], tri[2]);
+    }
+  }
+  return meshToManifold({ positions: Float32Array.from(positions), indices: Uint32Array.from(indices) });
 }
 
 function emptyResult(

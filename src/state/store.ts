@@ -9,6 +9,7 @@ import {
   type MeshData,
   type MeshMeta,
   type MeshWarning,
+  type RepairRecord,
 } from '../engine/types';
 
 export type Phase = 'idle' | 'importing' | 'ready' | 'beveling' | 'error';
@@ -26,6 +27,20 @@ export const BRUSH_MIN = 4;
 export const BRUSH_MAX = 80;
 /** Bulk selection uses the same feature threshold as the auto candidates. */
 const SHARP_DEG = 20;
+/** How many selection steps Ctrl+Z can walk back. */
+const HISTORY_LIMIT = 50;
+
+/**
+ * What a drag on the model does. `select` paints edges with the brush; `orbit`
+ * hands the pointer to the camera. Holding Space acts as `orbit` temporarily.
+ */
+export type Tool = 'select' | 'orbit';
+
+/** A short confirmation shown as a toast; `id` makes repeats re-trigger it. */
+export interface Notice {
+  id: number;
+  text: string;
+}
 
 export interface PreviewState {
   mesh: MeshData;
@@ -41,12 +56,17 @@ export interface PreviewState {
 
 export interface AppStore {
   phase: Phase;
+  /** Name of the open document; unchanged while another file is being read. */
   fileName: string | null;
+  /** Name of the file currently being imported, for the loading card. */
+  importingName: string | null;
   /** repaired source mesh, never mutated */
   mesh: MeshData | null;
   edges: EdgeTable | null;
   meta: MeshMeta | null;
   warnings: MeshWarning[];
+  /** What the import changed in the file (holes closed, slivers collapsed, ...). */
+  repairs: RepairRecord[];
   /** 1 byte per edge id, 0/1 */
   selected: Uint8Array | null;
   params: BevelParams;
@@ -57,6 +77,31 @@ export interface AppStore {
   progress: { stage: string; value: number } | null;
   error: string | null;
 
+  tool: Tool;
+  /** True while Space is held: the camera gets the pointer whatever the tool is. */
+  navHeld: boolean;
+  /** Selection snapshots, oldest first; the last one is what Ctrl+Z restores. */
+  history: Uint8Array[];
+  future: Uint8Array[];
+  exporting: boolean;
+  notice: Notice | null;
+  helpOpen: boolean;
+  /** Bumped to ask the viewport to open its file picker (button, Ctrl+O). */
+  openRequest: number;
+
+  setTool(tool: Tool): void;
+  setNavHeld(on: boolean): void;
+  /** Push the current selection as an undo step; call before a gesture mutates it. */
+  rememberSelection(): void;
+  /** Drop the step pushed by rememberSelection when the gesture changed nothing. */
+  settleSelection(): void;
+  undoSelection(): void;
+  redoSelection(): void;
+  setExporting(on: boolean): void;
+  setNotice(text: string | null): void;
+  setHelpOpen(on: boolean): void;
+  requestOpen(): void;
+
   beginImport(fileName: string): void;
   /** Temporary shell-only import (no topology yet); engine import uses setImported. */
   setMeshOnly(fileName: string, mesh: MeshData, meta: MeshMeta): void;
@@ -66,6 +111,7 @@ export interface AppStore {
     edges: EdgeTable,
     meta: MeshMeta,
     warnings: MeshWarning[],
+    repairs?: RepairRecord[],
   ): void;
   fail(message: string): void;
   toggleEdge(id: number, on?: boolean): void;
@@ -87,13 +133,36 @@ export interface AppStore {
   reset(): void;
 }
 
+function sameMask(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/**
+ * Replace the selection as one undoable step. A request that changes nothing
+ * (Select all when everything is already selected) leaves no history entry.
+ * Reads the store at call time, so it can sit above `useApp`'s definition.
+ */
+function commitSelection(next: Uint8Array): void {
+  const { selected, history } = useApp.getState();
+  if (!selected || sameMask(selected, next)) return;
+  useApp.setState({
+    selected: next,
+    history: [...history, selected.slice()].slice(-HISTORY_LIMIT),
+    future: [],
+  });
+}
+
 export const useApp = create<AppStore>((set, get) => ({
   phase: 'idle',
   fileName: null,
+  importingName: null,
   mesh: null,
   edges: null,
   meta: null,
   warnings: [],
+  repairs: [],
   selected: null,
   params: DEFAULT_BEVEL,
   preview: null,
@@ -103,7 +172,56 @@ export const useApp = create<AppStore>((set, get) => ({
   progress: null,
   error: null,
 
-  beginImport: (fileName) => set({ phase: 'importing', fileName, error: null }),
+  tool: 'select',
+  navHeld: false,
+  history: [],
+  future: [],
+  exporting: false,
+  notice: null,
+  helpOpen: false,
+  openRequest: 0,
+
+  setTool: (tool) => set({ tool }),
+  setNavHeld: (navHeld) => set((s) => (s.navHeld === navHeld ? s : { navHeld })),
+
+  rememberSelection: () => {
+    const { selected, history } = get();
+    if (!selected) return;
+    set({ history: [...history, selected.slice()].slice(-HISTORY_LIMIT), future: [] });
+  },
+  settleSelection: () => {
+    const { selected, history } = get();
+    const top = history[history.length - 1];
+    if (selected && top && sameMask(top, selected)) set({ history: history.slice(0, -1) });
+  },
+  undoSelection: () => {
+    const { selected, history, future } = get();
+    const previous = history[history.length - 1];
+    if (!selected || !previous) return;
+    set({
+      selected: previous,
+      history: history.slice(0, -1),
+      future: [...future, selected.slice()],
+    });
+  },
+  redoSelection: () => {
+    const { selected, history, future } = get();
+    const next = future[future.length - 1];
+    if (!selected || !next) return;
+    set({
+      selected: next,
+      history: [...history, selected.slice()].slice(-HISTORY_LIMIT),
+      future: future.slice(0, -1),
+    });
+  },
+  setExporting: (exporting) => set({ exporting }),
+  setNotice: (text) => set({ notice: text ? { id: Date.now(), text } : null }),
+  setHelpOpen: (helpOpen) => set({ helpOpen }),
+  requestOpen: () => set((s) => ({ openRequest: s.openRequest + 1 })),
+
+  // The name being read is kept apart from `fileName`: the open document keeps
+  // its own name until the new one has actually loaded.
+  beginImport: (name) => set({ phase: 'importing', importingName: name, error: null }),
 
   setMeshOnly: (fileName, mesh, meta) =>
     set({
@@ -115,11 +233,14 @@ export const useApp = create<AppStore>((set, get) => ({
       selected: null,
       preview: null,
       warnings: [],
+      repairs: [],
+      history: [],
+      future: [],
       progress: null,
       error: null,
     }),
 
-  setImported: (fileName, mesh, edges, meta, warnings) => {
+  setImported: (fileName, mesh, edges, meta, warnings, repairs = []) => {
     const selected = new Uint8Array(edges.count);
     for (let i = 0; i < edges.count; i++) {
       if (edges.flags[i] & EDGE_CANDIDATE) selected[i] = 1;
@@ -127,18 +248,32 @@ export const useApp = create<AppStore>((set, get) => ({
     set({
       phase: 'ready',
       fileName,
+      importingName: null,
       mesh,
       edges,
       meta,
       warnings,
+      repairs,
       selected,
+      history: [],
+      future: [],
+      tool: 'select',
+      showPreview: true,
       preview: null,
       progress: null,
       error: null,
     });
   },
 
-  fail: (message) => set({ phase: 'error', error: message, progress: null, preview: null }),
+  // The geometry worker only swaps documents after a successful parse, so a
+  // failed import leaves the open model, its selection and its preview valid.
+  fail: (message) =>
+    set((s) => ({
+      phase: s.meta ? 'ready' : 'error',
+      importingName: null,
+      error: message,
+      progress: null,
+    })),
 
   toggleEdge: (id, on) => {
     const { selected } = get();
@@ -167,7 +302,7 @@ export const useApp = create<AppStore>((set, get) => ({
     for (let i = 0; i < edges.count; i++) {
       if (edges.flags[i] & EDGE_CANDIDATE) next[i] = on ? 1 : 0;
     }
-    set({ selected: next });
+    commitSelection(next);
   },
   selectSharp: (kind, on) => {
     const { edges, selected } = get();
@@ -177,7 +312,7 @@ export const useApp = create<AppStore>((set, get) => ({
     for (let i = 0; i < edges.count; i++) {
       if (edges.flags[i] & mask && edges.dihedral[i] >= SHARP_DEG) next[i] = on ? 1 : 0;
     }
-    set({ selected: next });
+    commitSelection(next);
   },
   setBrush: (patch) =>
     set((s) => {
@@ -187,7 +322,7 @@ export const useApp = create<AppStore>((set, get) => ({
     }),
   clearSelection: () => {
     const { selected } = get();
-    if (selected) set({ selected: new Uint8Array(selected.length) });
+    if (selected) commitSelection(new Uint8Array(selected.length));
   },
 
   setParams: (patch) => set((s) => ({ params: { ...s.params, ...patch } })),
@@ -205,13 +340,21 @@ export const useApp = create<AppStore>((set, get) => ({
     set({
       phase: 'idle',
       fileName: null,
+      importingName: null,
       mesh: null,
       edges: null,
       meta: null,
       warnings: [],
+      repairs: [],
       selected: null,
       preview: null,
       showWireframe: false,
+      history: [],
+      future: [],
+      tool: 'select',
+      navHeld: false,
+      exporting: false,
+      notice: null,
       progress: null,
       error: null,
     }),
@@ -221,5 +364,13 @@ export function countSelected(selected: Uint8Array | null): number {
   if (!selected) return 0;
   let n = 0;
   for (let i = 0; i < selected.length; i++) n += selected[i];
+  return n;
+}
+
+/** Edges the analyzer flagged as worth beveling; fixed for a given edge table. */
+export function countCandidates(edges: EdgeTable | null): number {
+  if (!edges) return 0;
+  let n = 0;
+  for (let i = 0; i < edges.count; i++) if (edges.flags[i] & EDGE_CANDIDATE) n++;
   return n;
 }

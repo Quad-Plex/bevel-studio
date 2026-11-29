@@ -27,7 +27,7 @@ try {
   });
 
   await page.waitForSelector('.inspector', { timeout: 60000 });
-  const file = await page.$eval('.topbar-file', (el) => el.textContent);
+  const file = await page.$eval('.model-name', (el) => el.textContent);
   console.log(JSON.stringify({ dropped: file, errors }, null, 2));
 } finally {
   await browser.close();

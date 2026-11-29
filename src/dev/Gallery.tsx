@@ -106,7 +106,10 @@ function SliderDemo() {
   const [width, setWidth] = useState(0.5);
   const [profile, setProfile] = useState(0.5);
   return (
-    <Demo title="Slider" note="Native range input; accent fill, 14 px thumb, mono value pill.">
+    <Demo
+      title="Slider"
+      note="Native range input; accent fill, 14 px thumb, mono value pill. With `editable` the pill is a text field: Enter commits, Esc reverts, arrows step, and a typed value may pass the track's max up to `hardMax`."
+    >
       <Slider
         label="Width"
         value={width}
@@ -117,7 +120,30 @@ function SliderDemo() {
         onChange={setWidth}
         hint="Clamped per edge: the safe maximum for this selection is 0.62 mm."
       />
-      <Slider label="Profile" value={profile} min={0} max={1} step={0.05} onChange={setProfile} />
+      <Slider
+        label="Editable width"
+        value={width}
+        min={0.05}
+        max={1.2}
+        step={0.05}
+        hardMin={0.01}
+        hardMax={10}
+        unit="mm"
+        editable
+        onChange={setWidth}
+      />
+      <Slider
+        label="Profile"
+        note="0.5 = circular"
+        value={profile}
+        min={0}
+        max={1}
+        step={0.05}
+        editable
+        hardMin={0}
+        hardMax={1}
+        onChange={setProfile}
+      />
       <Slider
         label="Falloff"
         value={0.3}

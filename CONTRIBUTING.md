@@ -15,7 +15,9 @@ npm run dev        # http://localhost:5183
 ```
 
 Run `npm run typecheck`, `npm test` and `npm run build` before opening a pull
-request. `npm run acceptance` must stay green when you touch geometry.
+request. `npm run acceptance` must stay green when you touch geometry, and
+`npm run stress` must not fail more often than before (`SEEDS=30 CLAMP=on`
+is the run to compare; it prints the failing cases so they can be replayed).
 
 ## Layout
 
@@ -23,7 +25,9 @@ request. `npm run acceptance` must stay green when you touch geometry.
 |---|---|
 | `src/engine/` | Pure geometry code: STL I/O, repair, topology, bevel kernel, worker |
 | `src/viewport/` | three.js scene, edge overlay, picking, selection gestures |
-| `src/panels/`, `src/ui/` | Inspector, status bar, shared controls |
+| `src/app/` | App shell and global keyboard shortcuts |
+| `src/panels/` | Inspector, toolbar, hint bar, shortcuts dialog |
+| `src/ui/` | Shared controls (glass component kit) |
 | `src/state/` | zustand store, engine client, live preview, export |
 | `src-tauri/` | Desktop shell and packaging |
 | `tools/` | Acceptance, benchmark and browser checks |

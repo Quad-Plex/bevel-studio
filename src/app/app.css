@@ -2,9 +2,21 @@
    Owned by the viewport workstream. All colour comes from tokens.css; the canvas
    itself is transparent and sits on the CSS gradient below. */
 
+/* Stage (viewport + floating chrome) beside the docked inspector. The inspector
+   is a real grid column, so the canvas resizes with it instead of hiding behind
+   it. Without a model it renders nothing and the stage takes the whole window. */
 .app-shell {
   position: fixed;
   inset: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  background: var(--bg);
+}
+
+.stage {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
 }
 
 .vp {
@@ -162,6 +174,74 @@
   padding: 26px 26px 22px;
 }
 
+.vp-card--welcome {
+  width: min(460px, 100%);
+  padding: 32px 32px 22px;
+}
+
+.vp-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 22px 0 0;
+  padding: 0;
+  list-style: none;
+  text-align: left;
+}
+
+.vp-steps li {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.035);
+  font-size: var(--text-xs);
+  line-height: 1.3;
+  color: var(--fg-muted);
+}
+
+.vp-step-no {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.vp-kbd {
+  padding: 3px 6px;
+  border-color: rgba(6, 32, 26, 0.3);
+  background: rgba(6, 32, 26, 0.12);
+  box-shadow: none;
+  font-weight: 500;
+  color: var(--accent-fg);
+  opacity: 0.75;
+}
+
+.vp-foot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  margin: 18px 0 0;
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  color: var(--fg-subtle);
+}
+
+.vp-foot-mono {
+  font-family: var(--font-mono);
+  letter-spacing: 0.02em;
+}
+
 .vp-glyph {
   display: block;
   width: 46px;
@@ -220,9 +300,10 @@
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 12px;
   width: 100%;
-  height: 38px;
-  margin-top: 22px;
+  height: 40px;
+  margin-top: 14px;
   border-radius: var(--radius-sm);
   background: linear-gradient(
     160deg,
@@ -321,10 +402,11 @@
   animation: vp-fade-in var(--dur) var(--ease-out);
 }
 
+/* Sits above the hint bar (bottom: 14px) so the two never overlap. */
 .vp-toast {
   position: absolute;
   left: 50%;
-  bottom: 24px;
+  bottom: 66px;
   z-index: 4;
   display: flex;
   align-items: flex-start;
@@ -340,6 +422,22 @@
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
   animation: vp-toast-in var(--dur) var(--ease-out);
+}
+
+.vp-toast--ok {
+  align-items: center;
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--glass-border));
+}
+
+.vp-toast-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: var(--accent-fg);
+  background: var(--accent);
 }
 
 .vp-toast-dot {
@@ -412,9 +510,25 @@
   }
 }
 
+/* Narrow windows: the inspector drops below the stage as a bottom sheet. */
+@media (max-width: 899px) {
+  .app-shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+
+  .vp-toast {
+    bottom: 16px;
+  }
+}
+
 @media (max-width: 560px) {
   .vp-center {
     padding: 16px;
+  }
+
+  .vp-steps {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .vp-card {

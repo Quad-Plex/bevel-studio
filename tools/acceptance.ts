@@ -105,7 +105,11 @@ const cases: Expectation[] = [
   {
     label: 'all convex',
     excludePlate: false,
-    triangles: [2000, 3500],
+    // Corner blends meet the edge sweeps exactly (no overlapping strip), and the
+    // sweeps start at the blend's ring plane instead of being cut there, which
+    // removed several hundred sliver triangles; the shape, not the count, is the
+    // contract.
+    triangles: [1200, 3500],
     volume: [12700, 12860],
     bboxY: [61.85, 62.0],
   },

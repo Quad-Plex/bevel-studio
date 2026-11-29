@@ -39,8 +39,9 @@ export function Viewport() {
   const selected = useApp((state) => state.selected);
   const phase = useApp((state) => state.phase);
   const smoothing = useApp((state) => state.params.smoothing);
-  const fileName = useApp((state) => state.fileName);
+  const importingName = useApp((state) => state.importingName);
   const storeError = useApp((state) => state.error);
+  const brushing = useApp((state) => state.tool === 'select' && !state.navHeld);
 
   const importer = useStlImport();
   const selection = useEdgeSelection(hostRef, brushRef);
@@ -145,36 +146,15 @@ export function Viewport() {
     if (!storeError || phase === 'importing') setDismissedError(null);
   }, [storeError, phase]);
 
-  // F refits the model; W toggles the wireframe overlay.
+  // The inspector's Open button and Ctrl+O ask for the picker through the store;
+  // the hidden file input lives here.
+  const openRequest = useApp((state) => state.openRequest);
+  const handledOpen = useRef(openRequest);
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
-      const key = event.key.toLowerCase();
-      if (key !== 'f' && key !== 'w') return;
-
-      const target = event.target as HTMLElement | null;
-      if (
-        target &&
-        (target.isContentEditable ||
-          target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT')
-      ) {
-        return;
-      }
-
-      event.preventDefault();
-      if (key === 'f') {
-        controllerRef.current?.frame();
-      } else {
-        const state = useApp.getState();
-        state.setShowWireframe(!state.showWireframe);
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+    if (openRequest === handledOpen.current) return;
+    handledOpen.current = openRequest;
+    importer.openPicker();
+  }, [openRequest, importer]);
 
   // Dropping outside the viewport must not navigate the window to the file.
   useEffect(() => {
@@ -251,7 +231,7 @@ export function Viewport() {
     >
       <div
         ref={hostRef}
-        className={`vp-stage${edges ? ' has-brush' : ''}`}
+        className={`vp-stage${edges && brushing ? ' has-brush' : ''}`}
         onDoubleClick={onStageDoubleClick}
         {...selection}
       />
@@ -269,16 +249,33 @@ export function Viewport() {
           {!hasMesh && !busy && (
             <div className="vp-center">
               <section
-                className={`vp-card${dragging ? ' is-drop' : ''}`}
+                className={`vp-card vp-card--welcome${dragging ? ' is-drop' : ''}`}
                 aria-labelledby="vp-empty-title"
               >
                 <CubeGlyph />
                 <h1 id="vp-empty-title" className="vp-title">
-                  {dragging ? 'Release to load' : 'Drop an STL to begin'}
+                  {dragging ? 'Release to load' : 'Round off the edges of an STL'}
                 </h1>
-                <p className="vp-sub vp-sub--mono">STL · binary or ASCII · millimetres</p>
+                <p className="vp-sub">Drop a file anywhere in this window, or choose one.</p>
+
+                <ol className="vp-steps">
+                  <li>
+                    <span className="vp-step-no">1</span>
+                    Open a model
+                  </li>
+                  <li>
+                    <span className="vp-step-no">2</span>
+                    Paint the edges
+                  </li>
+                  <li>
+                    <span className="vp-step-no">3</span>
+                    Tune and export
+                  </li>
+                </ol>
+
                 <button type="button" className="vp-primary" onClick={importer.openPicker}>
-                  Browse files
+                  Open STL
+                  <kbd className="vp-kbd">Ctrl+O</kbd>
                 </button>
                 <button
                   type="button"
@@ -286,8 +283,13 @@ export function Viewport() {
                   onClick={() => void importer.loadSample()}
                   disabled={importer.busy}
                 >
-                  Load sample hook
+                  Try the sample hook
                 </button>
+
+                <p className="vp-foot">
+                  <span className="vp-foot-mono">STL · binary or ASCII · millimetres</span>
+                  <span>Runs on this computer. Nothing is uploaded.</span>
+                </p>
               </section>
             </div>
           )}
@@ -298,7 +300,7 @@ export function Viewport() {
                 <span className="vp-spinner" aria-hidden="true" />
                 <h1 className="vp-title vp-title--sm">
                   {phase === 'importing'
-                    ? `Reading ${fileName ?? 'STL'}`
+                    ? `Reading ${importingName ?? 'STL'}`
                     : 'Preparing model'}
                 </h1>
                 <p className="vp-sub">

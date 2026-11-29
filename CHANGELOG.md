@@ -8,6 +8,22 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Redesigned interface. The inspector is now a docked column instead of a
+  floating panel, so the canvas resizes beside it and the model is framed in
+  the part you can see; Export is pinned at the bottom and can no longer be
+  pushed off-screen. The panel reads in workflow order (Edges, Bevel, Checks),
+  with the result numbers next to Export. On narrow windows it becomes a bottom
+  sheet.
+- View and tool controls moved out of the inspector into a floating toolbar
+  over the viewport: tool, undo and redo, original-versus-bevel, wireframe,
+  shading, fit and help. "Show result" became an Original / Bevel switch.
+- The permanent nine-item hint bar is a short legend that follows the active
+  tool; the full list is in a shortcuts dialog (`?`). The separate status bar is
+  gone, its numbers live in the inspector.
+- "Clamp overlap" is now "Auto-limit width", with a description of what it does.
+- Muted and subtle text colours were raised to meet WCAG AA contrast, and
+  numbers use a thin space for grouping and a dot for decimals whatever the
+  system locale is, so "2 180" is never read as 2.18.
 - New bevel kernel (plan → sweeps and blends → boolean). Widths are limited by
   real geometry (wall thickness, gaps between walls) measured with BVH ray
   casts instead of by triangle shapes; a 0.1 mm sliver triangle no longer
@@ -24,6 +40,30 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Reflex corners: two beveled rims that turn a corner over an unselected inside
+  edge are carried round it on a circle (a revolved section, a horn torus), so
+  the bevel's footprint is a quarter disc and the surface is smooth. They used
+  to meet in a mitre, a sharp ridge with a pointed footprint.
+- Partial corners: when only two outside edges of a corner are selected, the
+  corner is blended and the rounding runs out along the unselected edge instead
+  of ending in a ridge (and, on some corners, in a self-intersection).
+- Select and Orbit tools. Dragging over the model used to paint edges, which
+  left no way to rotate it except from empty background; now `R` / the toolbar
+  switch to orbit, `S` back to select, and holding Space orbits temporarily.
+- Undo and redo buttons, and Clear, All outside, All inside and `A` are now
+  undoable (only brush strokes were before).
+- Open button in the inspector and `Ctrl+O`; `Ctrl+S` exports. Export confirms
+  with a notice naming the file and its size.
+- Width and profile accept typed values (Enter commits, Esc reverts, arrow keys
+  step); a typed width may exceed the slider's 3 mm range, up to 10 mm.
+- The Checks section shows what the engine reported, which was dropped before:
+  skipped or limited edges (with how to fix a limit), shells, unresolved holes,
+  and what the importer repaired.
+- Volume change against the original next to the result numbers, and the model
+  size in the header.
+- `C` compares original and bevel; `?` opens the shortcuts dialog.
+- Welcome screen explains the three steps and that nothing leaves the machine;
+  favicon; the window title follows the open file.
 - Rolling-ball vertex blends at any fully beveled corner, for any number of
   faces and for inside corners, including irregular corners with an extra
   near-flat crease.
@@ -33,18 +73,317 @@ All notable changes to this project are documented here. The format follows
   runs across them.
 - Repair step R8 flips away cap sliver triangles (a vertex lying on the
   opposite edge, such as a 1 µm step between two caps).
-- A result with crossing triangles is retried once with a 1e-4 mm arc inset.
+- A result with crossing triangles is retried with the arcs pulled in by 1e-4 mm and, if that is not enough, 2e-3 mm.
 - Inspector: brush filter (all / outside / inside), brush size, select all
   outside or inside edges, clear.
 
 - Bevel-band tint: triangles created by the cut solids are shaded light purple,
   so the fillet is distinguishable from the untouched surface.
-- Wireframe toggle for the shaded model, in the inspector and with `W`.
+- Wireframe toggle for the shaded model, in the toolbar and with `W`.
 - Concave edges are beveled as additive rolling-ball fillets; their faces are
   tinted like cut bevels.
 
 ### Fixed
 
+- Hairline steps inside a bevel are closed in the mesh. Where a corner's sphere
+  meets the sweep beside it past a short facet (8-segment, 0.75 profile bevels on
+  the hook tip showed a thin dark slit 0.3 mm long, a 40 µm wall), or a bevel
+  meets the wall it ties into, the boolean left a wall of a few tens of microns
+  between two surfaces. `bevel/stitch.ts` collapses the short edges of such thin
+  triangles after the weld (never moving the part's own vertices, and dropped
+  unless the result stays a valid solid of the same volume with no new crossings
+  or inward-facing triangles). The viewer's thin-wall rule also reads the
+  surface from the thick triangles around a wall, or from the slivers that face
+  another way where there are none, so a long wall between strips of slivers is
+  not its own reference.
+- Inside fillets that run out through a wall at a slant (a groove cut across a
+  block at 20° and 45°) no longer tear where they meet the rounded rims around them.
+  At 20° the fix is removing an end clip (below); at 45° the corner was jagged for a
+  second reason. The rim that rounds the fillet's arc on the wall was a chain of
+  sweeps along the arc's planar facets, and where the groove is slanted the ball is
+  not tangent to a facet at its edge but touches the surface a good way off, past the
+  facet, so a facet's plane followed that far ran below the floor and dug a ledge
+  (12 mm of steep creases at the 45° corner of the stress shapes). A fillet that
+  leaves the face at 30° or more now gets a rolling-ball rim: the ball's path is the
+  fillet profile's offset on the plane a radius under the face, and the cutter is the
+  union of one convex block per step of that path (planes cut from a cube, the steps
+  overlapping a hair, where trimmed to the same plane they left a membrane of the
+  part), less the union of the ball's hulls (a loft of the ball's sections folds
+  over itself where the path turns as tightly as the ball is big). The result is
+  smooth, with a fifth to a half of the creases. Any defect in a result with such a
+  rim (crossings, triangles facing inward, a rim that could not be built) makes the
+  kernel redo it with the facet chain, valid if rough, so the rim cannot cost a
+  valid result (it is also only used on parts of up to 12 000 triangles, past which those
+  checks are not run). About a fifth of the attempts fall back. `npm run stress` counts
+  the runs that keep the rolling-ball rim.
+  An end clip added for those fillets (a plane through the wall's end line) cut
+  the fillet short of the floor by a fifth of a millimetre and left a step the
+  rims could not follow, a jagged gap with a loose fin; the fillet now runs out
+  to the wall alone, as for a groove cut square, and the part's convex hull
+  still keeps it from reaching outside the part. The stress harness gained the
+  groove shapes (square, 20°, 45°) and a step corner.
+- Over-wide bevels with Auto-limit off no longer cross themselves. A chain of
+  edges turning by up to 45° (the turns that are built as one mitred sweep) is
+  now limited where its inside would fold over itself whatever the Auto-limit
+  setting (it was only done for turns under 20° and only with Auto-limit on): a
+  width past a cylinder's radius sent the sweeps through each other. The
+  narrower-width fallback also works with Auto-limit off now (it could not
+  narrow the widths the planner itself held down, so it repeated the same
+  failure), tries 0.2 of the width as a last step, and reports the width the
+  widest edge got. The stress harness takes `WIDTHS=` to test widths of several
+  times a shape's size: the raw kernel now fails 4 of 975 such runs (widths
+  3-5 times the shape's size, all valid once narrowed) and none at up to twice.
+- A bevel no longer ties into a curve cut into facets with a ledge. On the hook
+  the tip's wall bends away by 8° after 0.47 mm, so a bevel wider than that
+  ended on the first facet's plane a hair below the next facet, and its cutter
+  stood there as a wall: a dark hairline the whole height of the part (22 µm
+  wide at 0.85 mm, 49 µm at 2.65 mm, and the very thing the bevels are for:
+  where they tie back in, no crease). The cutter's feet now lean along the face,
+  20° away from the material and at most 0.06 radii high, so the cut ends in a
+  point on the surface and the bevel meets it in a crease no steeper than its
+  own facets. The hook's selection had 40 mm of such ledges at 0.5 mm and 350 mm
+  at 0.85 mm (counted as edges where a bevel triangle meets an original one at
+  more than 45°); it has none along the edges and about 1 mm at the corners.
+  The wedge is a sliver the boolean occasionally cannot resolve (or splits off
+  as a fragment of its own), so the first retry gives the lean up and so does a
+  result with more shells than the part had (the ledge then stands as before,
+  but the result is valid). The 700-run stress set fails in the same 10 cases
+  as without the lean (1.4 %); one more it produced (a stray fragment on the
+  twisted box) is the case the shell check retries.
+  What is left at a corner where a blend meets the sweep beside it is the same
+  step, 10–30 µm, from the blend's plane being the facet at the corner and the
+  sweep's the facet a little farther on; the viewer shades it away (below), the
+  geometry keeps it.
+- The self-intersection gate no longer fails results over specks, and fixed a family
+  of failures at high segment counts. A two-edge partial corner at 10–12 segments
+  (a sphere facet 0.04 mm across against a sweep's chord) crossed itself by under a
+  micron: the two surfaces overlapped in a few ten-thousandths of a square
+  millimetre and the gate called it a fold, blocked export and, with the narrower
+  fallback on, narrowed the whole bevel. A crossing now counts only when its
+  smaller triangle is over 20 µm across, and a coplanar overlap only when it shares
+  over 0.001 mm² (no slicer resolves less), and a small triangle (under 0.05 mm²)
+  that stays within 30 µm of the other's plane is on the surface, not through it.
+  Auto-limit on at 875 random runs with new seeds: 7 failures (all 8 at 12 segments
+  with a partial corner) down to 0. The same also lets the hook keep its leaning
+  feet at 1.2–1.6 mm, where a 27 µm poke at its far corner had made the retry give
+  them up and the tip's ledge came back.
+- A sweep that the corner walls and blends trim away entirely is no longer counted as
+  one that could not be built ("1 edge sweep could not be built and was skipped",
+  which also made the boolean run twice): cutting an empty solid again reports
+  NonFiniteVertex. It contributes nothing, as it should.
+- Material no longer appears outside the part. An inside fillet that runs out
+  through a wall at a slant (a groove cut at 20° through a block) left a wedge over
+  the floor beyond the end of the wall, up to the block's far side and past it.
+  Material is only ever added inside the part's convex hull, so every fill is
+  cut back to it (a plane through each face's end line, tried first, cut the fillet
+  short at the front of a slanted groove; see below) (twisted boxes meeting in a crack of 37°: the fillet's 8 mm
+  extension left a wedge 0.4 mm below the part). The stress harness now checks that
+  nothing of a result lies outside the part's bounding box (`poke`); 2 625 random
+  runs, mixed and sharp selections, Auto-limit on: 0 failures (18 and 4 pokes
+  before, all on the twisted box).
+- When the first attempt crosses itself and the leaning feet are the suspect, only
+  the chains whose cutters are near the crossing give them up first (4 of 27 on the
+  hook), and the rest of the bevel keeps its lean; then all of them, as before.
+- The triangle BVH dropped part of itself: its node arrays were sized for leaves of
+  four triangles, a median split leaves as few as two, and a typed array silently
+  ignores writes past its end, so on 23 of the 35 test shapes the nodes past the
+  limit had no bounds and rays missed the triangles under them. Every ray the
+  planner casts (width limits from walls and gaps, the corner ball's fit) could
+  miss a wall. The arrays
+  are now sized for the worst case and a test checks every triangle is reachable.
+- A result with triangles facing into the part (a membrane of a few microns left
+  between two cutters or lying on a wall; the stress harness already counted
+  them) is now a defect for the kernel too: it is retried like a crossing (without
+  the leaning feet, with plain corner profiles, with the arcs pulled in) and, if
+  it stays, reported as `bevel.insideFacing`, a warning that does not block
+  export. The check uses the BVH and costs about 6 % of the exhaustive one
+  (0.26 s against 4.5 s over 192 results), so it runs up to 20 000 triangles.
+  Found on the hook with Auto-limit off at 1.5 mm and the notch's edges selected:
+  the inside fillet there is tangent to an extended facet plane that floats 0.19 mm
+  in the air past the notch's 0.5 mm facets, one sweep is invalid at every width
+  from 0.7 mm, and a 31 µm skin was left on the wall. Auto-limit holds that edge to
+  0.22 mm and the result is clean; with it off the kernel now says so. The retry
+  cleared the octahedron at 20 mm (profile 0.75) that failed the same way: of 350
+  stress runs 1 fails, from 2; the 700-run set is unchanged at 9.
+- A tab at the corner where bevels meet is gone (hook tip at 2.4 mm: a flap 0.06 mm
+  wide and 0.4 mm tall standing out of the bevel's tie-in, dark in the viewer).
+  The cause was not the facets: when a corner's sphere reaches past the end of a
+  short edge (the tip's first facet is 0.49 mm, the sphere reaches 0.79 mm at
+  1.14 mm), the chain's sweep ran on over the next facet and was cut off at the
+  node by the mitre plane against the corner's other rim, as at a plain mitred
+  corner, instead of at the sphere's ring plane. Between the two planes the
+  chain's lower arc was missing and its cut ended in a wall 56 µm deep. A chain
+  whose first edges end inside a blend's reach is now trimmed at the ring plane
+  too (up to eight edges, gentle turns only), and its profile eases to the
+  sphere's circle from there. The tallest hairline wall on the hook's selection
+  went from 90 µm to 21 µm at 2.4 mm and 50 µm to 13 µm at 0.85 mm; ledges
+  longer than a millimetre are gone at every width (3.3 mm of them at 2.4 mm).
+  The 700-run stress set fails in 9 cases, one fewer than before and none new.
+- The viewer shades the hairline wall left where a corner's sphere meets the
+  sweep beside it (10–60 µm, from the same facets) as part of the surfaces it
+  joins. It is far too small to see as geometry but was shaded with its own flat
+  normal and drew a dark line along the joint; a thin triangle whose normal is
+  over 60° from the area-weighted surface around its corner takes that normal
+  there (`src/viewport/creasedNormals.ts`).
+- Corners where inside and outside bevels meet are smooth now in the common
+  cases, not mitred (found by rendering a stepped part and a boss on a plate
+  with every edge selected: the rounded vertical edge ran straight down into
+  the floor fillets and left a rumpled notch there).
+  - Two inside fillets round the foot of a block turn its corner on a revolved
+    section (a horn torus), round the corner edge, or round its rounding when
+    that edge is beveled too (circular profile). The axis sits a little behind
+    the walls so the section never crosses it, and the fillet is added after
+    the cuts, as the rounding of the corner edge would otherwise cut it back.
+  - An inside fillet with only one of its two rims selected follows its arc
+    and fades out along the other rim, like the run-out at a partial corner.
+  - A run-out leaves two radii of its edge free when bevels start at the far end.
+  - Of 520 random mixed selections, 387 had a mitred mixed corner before and
+    146 have now; mixed selections fail in 0.2–0.6 % of runs. The whole
+    stress set is at 0.8 % with Auto-limit on and 3.1 % with it off (1.4 % and
+    below with the narrower-width fallback), from 5.5 % and 6.6 %.
+- Asking for a wider bevel never makes an edge's bevel narrower. On the hook the
+  tip took 1.14 mm at 2.00 mm and 0.53 mm at 2.05 mm (and some edges shrank
+  between 0.5 and 0.6 mm), because each width limit had a threshold in the width
+  asked for: the wedge exception switched off once the request passed L / k,
+  the rays reached only 2·k·width, the corner ball-fit search started from the
+  request, the second planning pass ran only when something narrowed, and the
+  room two blends share along a short edge was split by the widths asked for
+  (one end shrank as the other was asked for more), as was the ramp's iteration
+  (it settled below its solution, lower the more a node was asked for). Each
+  is now a function of the geometry alone, or a maximum over the radii allowed
+  up to the request. A check over every stress shape and 40 widths each (91 000
+  comparisons) found 767 drops; it finds none now.
+- No step where a corner blend meets the next facet past a short one. The hook
+  tip's 69° corner is followed by a 0.49 mm facet and then a longer one that
+  turns 8° the other way; at 2 mm and more (Auto-limit off) the corner's sphere
+  reached 1 mm past the short facet and ended against the next facet's sweep in
+  a 0.18 mm step, a dark ledge across the bevel. The sphere and the sweep are
+  the surfaces of two different facets, and they differ by about the overshoot
+  times the sine of the turn. The corner's radius is now capped so that stays
+  under 0.06 mm (`STEP_TOLERANCE`): 1.21 mm instead of 2.2 at that corner, the
+  rest of the rim ramps up from there. The cap depends on the geometry only, so
+  it keeps widths monotone, and it applies with Auto-limit off too. Tried and
+  dropped: adding the next facet's plane to the corner (it is a concave kink, so
+  the ball cannot follow it), starting the next sweep at the sphere's ring plane
+  (a crack at moderate widths), a slower ramp over the overshoot (no effect).
+- Sweeps and corner blends meet vertex to vertex on any dihedral. The arc of a
+  sweep was spaced evenly in angle, the blend's sphere in the bend of a quarter
+  circle; they agree at 90° only, and on the hook tip's 111° wedge the vertices
+  were up to 0.07 radii apart, which left slivers and a hairline along the
+  ring where the corner dome meets the edge. Near-duplicate vertices (2–50 µm
+  apart) on the hook fell from 348 to 222.
+- Non-circular profiles meet corner blends smoothly. The blend is a sphere, so
+  a boxy (or chamfer-ish) sweep ended against it in a step, a dome with the
+  edges running off it. The sweep's section now eases back to the circle over
+  one radius next to a blend (`Ease`, `EASE_RADII`). Found by rendering a cube
+  at profile 1 and a stepped part at 0.75. The easing asks more of the boolean
+  (stress failures at profiles 0.25 and 0.75 went from 0–0.6 % to 2–3 %), so
+  the first retry of a failing result drops it and gives the old step back,
+  which brings the rate down to where it was.
+- Foot fillets round a beveled corner edge also at profiles above 0.5 (found
+  rendering the stepped part at 0.75: the mitre cut the fillets back).
+- The overlap of two solids that meet on a mitre plane is 1 % of the radius, at
+  least 6 µm (it was 5 %): the larger one showed as a thin slit along the mitre
+  of two fillets at a block's corner.
+- A result that still crosses itself after the retries is tried again with the
+  whole bevel narrower (97, 60, 40 %, then a try between the last two), and
+  says so, instead of being export-blocked. The attempts skip the retries and
+  stop when they would take the bevel past 2.5 s (a 17 000-triangle model
+  failing would otherwise take 20 s). This rescued about 60 % of the failures
+  in 2100 random runs; `npm run stress` measures the kernel without it
+  (`NARROWING=on` keeps it).
+- Mixed inside/outside selections and the boxy profile fail far less often.
+  Outside and inside bevels together failed in 11 % of stress runs (520 mixed
+  selections); now 0.6 % (780 runs on fresh seeds), and the whole stress set
+  went from 5.3 % to 0.8 % (2.0 % on fresh seeds, mostly faceted spheres, tori
+  and cylinders). Causes:
+  - The boxy profile (above 0.5) pushed the arc away from its chord, which on a
+    sharp wedge (dihedral above ~110°) carried it out through the faces and
+    folded the cutter's own section over itself (28 of 1120 sections). It now
+    moves the arc part of the way (70 % at profile 1) toward the sharp corner.
+  - Two separate cutters that met exactly on a mitre plane (a rim and the arc
+    round an inside fillet; two fills round a block's foot) left a membrane of
+    base material there. They now reach 5 % of the radius past it.
+  - A chamfer-profile arc round an inside fillet is one chord, not several
+    that touch end to end.
+  - An inside fillet that ends against a wall with material behind it reaches a
+    hair into it; its end face was coplanar with the wall and left a skin.
+- Vertex blends and edge sweeps no longer overlap. The blend carried ~2.5 radii
+  of edge strip and its sphere was laid out along the world axes while every
+  sweep lays its arc along its own faces, so each corner left a seam of sliver
+  triangles and flaps, and a model that was not axis-aligned got up to five
+  times the triangles. Each sweep now ends where the ball leaves its cylinder,
+  the blend owns only the corner cell, and the sphere is bent onto the corner's
+  face normals so the surfaces meet vertex to vertex; the blend's outer slab
+  also reaches as far past the faces as the sweeps' band. A turned cube went
+  from ~1 500 triangles (hundreds of slivers) to ~560.
+- Raising the width could leave base surface uncut inside the bevel band, with a
+  grey triangle poking through it, where a rim chain curls back on itself (the
+  hook's rounded end). A chain's end trims acted in a cube that grows with the
+  width, so at ~2 mm the far end's trim plane reached the chain's head and
+  deleted cutter there. They now act only in a tube along the chain's first
+  edges.
+- A flat triangle reached out to the original corner at the end of a bevel that
+  runs out through a wall (the end of the hook's rim). The cutter ended exactly
+  in the wall's plane, the boolean treated the two faces as coplanar and kept a
+  skin of the wall across the groove's end. A cutter whose edge leaves through a
+  wall now overshoots it by 0.01 mm (at most 2 % of the radius); a wall the edge
+  ends against, with material behind it, is still met exactly.
+- A corner whose neighbouring edge ramps up under Auto-limit showed a flat step
+  across the corner (the hook's left end at 2 mm): the sweep was cut at the
+  blend's ring plane with the radius the ramp had reached by then, larger than
+  the blend's. The sweep now starts at that plane with the blend's own radius.
+- The blend at an acute corner (the hook's tip) left uncut strips of wall beside
+  its dome, which stood up as grey pillars. Its cutter now covers the whole
+  corner cell and is bounded by the ring planes, not by a slab.
+- The hook's tip took only 0.35–0.75 mm of a 2 mm bevel. Auto-limit measured
+  each face as far as its first triangle edge, so a curve cut into facets (the
+  hook's outer rim, 2 mm wide per facet) looked a few tenths of a mm wide, and
+  the stations beside an acute corner saw a face narrowing to a point. A face is
+  now measured along the surface across creases under 20°, and a station that
+  sees a wedge opening up away from its corner is dropped. The tip now keeps
+  1.14 mm, level with the arms (1.34 mm).
+- The clamp's radius ramp no longer starts inside a corner blend: a sweep met
+  its blend at a different radius and the corner showed a notch. The plan is
+  made twice; the second pass ramps from the blends' ring planes, and a corner
+  whose rolling ball would not fit inside the part (a tetrahedron's tip at
+  twice its inscribed radius) is limited to what fits.
+- A circle cut into facets (a cylinder's rim, a hole) was built as an open
+  chain with its two ends trimmed against each other, and above ~1 mm the long
+  extension stubs cut most of the cutter away: a 4 mm bevel on a 10 mm cylinder
+  removed 0.2 mm³ instead of 430. Closed chains are now built as a closed loft
+  with no ends, and cost the same triangles at any width.
+- Three or more selected edges meeting at a corner that also has an unselected
+  edge (four of a pentagonal pyramid's five apex edges) were mitred against
+  each other and crossed at the tip; they now meet in a corner blend with a
+  run-out along the unselected edge.
+- The blend at the tip of a sharp spike (8 mm base, 40 mm tall) was never
+  built: its rolling ball sits seven radii below the tip, outside the search
+  box. The box now grows until it holds the apex.
+- A reflex-corner wrap between rims of different dihedral twisted its last
+  band across itself; such corners are mitred as before.
+- A cutter that is not a valid solid (a trim at a degenerate angle left
+  non-finite vertices) failed the whole boolean and returned no mesh. It is
+  left out and the boolean redone.
+- Memory: the kernel kept every cutter, hull and trim alive until the garbage
+  collector ran, which it does not do while the WASM heap fills. A run of heavy
+  previews (12 segments on a faceted sphere) ended in "The mesh could not be
+  converted to a solid". Temporaries are freed as soon as they are spent.
+- Corner spheres reach 48 segments instead of 32, so 12-segment arcs have
+  matching sphere facets.
+- Nodes joined by a short edge (under 2 % of the part and three radii) share
+  one radius: two small blends of slightly different size side by side crossed
+  in the hook's stem-corner cluster.
+- A failed import no longer renames the open model to the file that failed and
+  no longer wipes its preview; the document, selection and result stay as they
+  were and only the error is shown.
+- Switching shading no longer re-runs the bevel job: `smoothing` is display
+  only, but the live preview depended on the whole parameter object.
+- The Export button no longer spins during every live preview; it only shows
+  progress while exporting.
+- The hint bar overlapped the inspector at 1440 px wide, and the inspector
+  clipped Export below the fold on a 900 px tall window.
+- The browser console logged a 404 for the missing favicon.
 - The outer rim of the reference hook is beveled continuously through the
   plate corner, and the three-way corner is round instead of thinning to a
   point.
@@ -69,6 +408,36 @@ All notable changes to this project are documented here. The format follows
 - The boolean result is welded at 1e-3 mm, and sub-weld contacts are tested as
   coplanar rather than reported as crossings, so the all-convex hook selection
   is exportable.
+
+### Added (tooling)
+
+- `npm run stress` (`tools/stress.ts`): random selections, widths, segment
+  counts and profiles on ~35 shapes plus the hook, checked for watertightness,
+  crossing triangles, inverted faces and volume gain; failing cases are written
+  out with everything needed to replay them. With Auto-limit on, failures went
+  from 13 % to under 6 % of runs while it was built.
+
+### Known issues
+
+- Some mixed corners are still mitred (the Inspector says so): a convex edge
+  with an inside fillet that has an unselected inside neighbour, a fillet round
+  a beveled corner edge at a chamfer-like profile (below 0.5), a short corner
+  edge (under 2.5 radii), and two rims of different dihedral over an unselected
+  inside edge. They are valid in nearly every case. With every edge selected,
+  the stress shapes have none left apart from the torus's tessellation creases.
+- Faceted surfaces (a 16-sided cylinder, a 12-segment sphere, a torus) with the
+  shallow creases between facets selected still fail now and then at 8–12
+  segments; with only the rims selected they do not. Fewer arc segments on a
+  shallow crease was tried and did not help, so the cause is not the spacing
+  of the points. The narrower-width fallback rescues some.
+- The hook tip at 2 segments and width 1.5+ crosses itself where the rounding
+  grazes the crease beside the wedge; the fallback gives 1.10 mm instead of 1.14.
+- The convex wrap's cutter crosses itself near its axis (the section reaches
+  past the wall); the boolean copes. Moving its axis the way the fillet wrap's
+  is made the stress runs worse (2.4 % against 0.4 % failing).
+- Where a bevel ends against a wall with material behind it (the hook's rim
+  against the stem), the end of the groove is a flat face in the wall's plane,
+  tinted like a bevel.
 
 ## [0.1.0] — 2026-11-15
 

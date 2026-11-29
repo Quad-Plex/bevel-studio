@@ -1,15 +1,17 @@
+import { formatNumber } from '../ui/format';
 import { getEngine } from './engine';
 import { useApp } from './store';
 
 /**
  * Export the current bevel as a binary STL, preserving millimetres and origin.
  * Refuses to write a mesh the engine already knows is not watertight, and
- * reports failures instead of leaving an unhandled rejection.
+ * reports failures instead of leaving an unhandled rejection. Success is
+ * confirmed with a notice, because a browser download gives no other signal.
  */
 export async function exportModel(): Promise<void> {
   const state = useApp.getState();
-  const { edges, selected, params, preview, meta, phase } = state;
-  if (!edges || !selected || phase === 'importing') return;
+  const { edges, selected, params, preview, meta, phase, exporting } = state;
+  if (!edges || !selected || phase === 'importing' || exporting) return;
 
   const ids: number[] = [];
   for (let i = 0; i < selected.length; i++) if (selected[i]) ids.push(i);
@@ -27,7 +29,7 @@ export async function exportModel(): Promise<void> {
     return;
   }
 
-  state.setBeveling(true);
+  state.setExporting(true);
   state.setError(null);
   try {
     const { bytes, name } = await getEngine().exportStl(Uint32Array.from(ids), params);
@@ -38,11 +40,19 @@ export async function exportModel(): Promise<void> {
     anchor.download = name;
     anchor.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+
+    const triangles = preview?.meta.triangles;
+    useApp
+      .getState()
+      .setNotice(
+        `Exported ${name} · ${formatNumber(bytes.byteLength / 1024, 0)} KB` +
+          (triangles ? ` · ${formatNumber(triangles)} triangles` : ''),
+      );
   } catch (error) {
-    state.setError(
-      error instanceof Error ? `Export failed: ${error.message}` : 'Export failed.',
-    );
+    useApp
+      .getState()
+      .setError(error instanceof Error ? `Export failed: ${error.message}` : 'Export failed.');
   } finally {
-    state.setBeveling(false);
+    useApp.getState().setExporting(false);
   }
 }

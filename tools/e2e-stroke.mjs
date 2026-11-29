@@ -19,11 +19,8 @@ try {
   await page.goto('http://localhost:4173/?sample=1', { waitUntil: 'networkidle0' });
   await page.waitForSelector('.inspector', { timeout: 60000 });
 
-  const count = async () => {
-    const text = await page.$eval('.statusbar', (el) => el.textContent ?? '');
-    const match = text.match(/(\d+) of (\d+) candidates/);
-    return match ? Number(match[1]) : -1;
-  };
+  // The inspector's edge summary carries the live counts as data attributes.
+  const count = () => page.$eval('[data-edge-summary]', (el) => Number(el.dataset.selected));
 
   // Clear the auto-selection.
   await page.keyboard.down('Shift');
@@ -33,17 +30,17 @@ try {
   const cleared = await count();
 
   // Coarse left drag along the top ridge: few pointer events, many edges crossed.
-  await page.mouse.move(500, 190);
+  await page.mouse.move(360, 226);
   await page.mouse.down({ button: 'left' });
-  await page.mouse.move(880, 320, { steps: 1 });
+  await page.mouse.move(670, 338, { steps: 1 });
   await page.mouse.up({ button: 'left' });
   await new Promise((resolve) => setTimeout(resolve, 250));
   const added = await count();
 
   // Same path with the right button.
-  await page.mouse.move(500, 190);
+  await page.mouse.move(360, 226);
   await page.mouse.down({ button: 'right' });
-  await page.mouse.move(880, 320, { steps: 1 });
+  await page.mouse.move(670, 338, { steps: 1 });
   await page.mouse.up({ button: 'right' });
   await new Promise((resolve) => setTimeout(resolve, 250));
   const removed = await count();

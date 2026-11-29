@@ -90,6 +90,20 @@
   font-size: var(--text-xs);
 }
 
+.bs-btn--lg {
+  height: 40px;
+  min-height: 40px;
+  padding: 0 18px;
+  gap: 8px;
+  border-radius: 10px;
+  font-size: var(--text-md);
+}
+
+.bs-btn--block {
+  display: flex;
+  width: 100%;
+}
+
 /* the small button still needs a 32 px hit area on a fine pointer */
 .bs-btn--sm::after {
   content: '';
@@ -266,6 +280,13 @@
   color: var(--fg);
 }
 
+/* Sits next to the label and pushes the value readout to the far edge. */
+.bs-field__note {
+  margin-right: auto;
+  font-size: var(--text-xs);
+  color: var(--fg-subtle);
+}
+
 .bs-field__hint {
   margin: 0;
   font-size: var(--text-xs);
@@ -301,6 +322,54 @@
 
 .bs-field.is-disabled .bs-value {
   opacity: 0.55;
+}
+
+/* Editable readout: the pill becomes a text field that still reads as a pill. */
+.bs-value--input {
+  gap: 4px;
+  padding: 0 9px 0 4px;
+  cursor: text;
+  transition:
+    border-color var(--dur) var(--ease),
+    background-color var(--dur) var(--ease),
+    box-shadow var(--dur) var(--ease);
+}
+
+.bs-value--input:hover:not(.is-disabled) {
+  border-color: var(--border-strong);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.bs-value--input:focus-within {
+  border-color: var(--accent-line);
+  background: rgba(255, 255, 255, 0.09);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.bs-value__input {
+  width: 5ch;
+  min-width: 0;
+  height: 22px;
+  padding: 0 0 0 6px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  text-align: right;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+}
+
+.bs-value__input:disabled {
+  cursor: not-allowed;
+}
+
+.bs-seg.is-disabled {
+  opacity: 0.5;
+}
+
+.bs-seg.is-disabled .bs-seg__option {
+  cursor: not-allowed;
 }
 
 /* ---------- slider ---------- */

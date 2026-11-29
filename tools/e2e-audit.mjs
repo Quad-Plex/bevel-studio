@@ -25,8 +25,12 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 500));
 
   const before = await page.$eval('.stats', (element) => element.textContent ?? '');
-  const slider = await page.$('input[type=range]');
-  if (!slider) throw new Error('No slider found');
+  // The Width slider, found by its label: the first range input is the brush size.
+  const widthSlider = await page.evaluateHandle(
+    () => [...document.querySelectorAll('label')].find((l) => l.textContent === 'Width')?.control,
+  );
+  const slider = widthSlider.asElement();
+  if (!slider) throw new Error('No width slider found');
   await slider.focus();
   for (let i = 0; i < 6; i++) await page.keyboard.press('ArrowRight');
   await new Promise((resolve) => setTimeout(resolve, 2500));

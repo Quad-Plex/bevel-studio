@@ -6,13 +6,23 @@ export type SegmentedProps = {
   options: { value: string; label: string }[];
   onChange: (v: string) => void;
   size?: 'sm' | 'md';
+  /** Accessible name for the group; there is no visible label of its own. */
+  label?: string;
+  disabled?: boolean;
 };
 
 /**
  * Single-select segmented control. The moving pill is a transform, so the
  * indicator glides without layout work; arrow keys / Home / End move selection.
  */
-export function Segmented({ value, options, onChange, size = 'md' }: SegmentedProps) {
+export function Segmented({
+  value,
+  options,
+  onChange,
+  size = 'md',
+  label,
+  disabled = false,
+}: SegmentedProps) {
   const refs = useRef<Array<HTMLButtonElement | null>>([]);
   const count = options.length;
   const found = options.findIndex((option) => option.value === value);
@@ -28,7 +38,12 @@ export function Segmented({ value, options, onChange, size = 'md' }: SegmentedPr
   };
 
   return (
-    <div className={`bs-seg bs-seg--${size}`} style={style}>
+    <div
+      className={`bs-seg bs-seg--${size}${disabled ? ' is-disabled' : ''}`}
+      style={style}
+      role="group"
+      aria-label={label}
+    >
       <span className="bs-seg__pill" aria-hidden="true" />
       {options.map((option, optionIndex) => (
         <button
@@ -38,6 +53,7 @@ export function Segmented({ value, options, onChange, size = 'md' }: SegmentedPr
           }}
           type="button"
           className="bs-seg__option"
+          disabled={disabled}
           aria-pressed={option.value === value}
           onClick={() => onChange(option.value)}
           onKeyDown={(event) => {

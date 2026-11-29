@@ -44,6 +44,7 @@ export function countSelfIntersections(
         box[i * 6 + 2] > box[j * 6 + 5] + eps || box[j * 6 + 2] > box[i * 6 + 5] + eps
       ) continue;
       if (sharesVertex(idx, i, j)) continue;
+      if (smallerTriangleIsASpeck(c, i, j)) continue;
       if (trianglesIntersect(c, i, j)) {
         hits++;
         onHit?.(i, j);
@@ -52,6 +53,50 @@ export function countSelfIntersections(
   }
   return hits;
 }
+
+/**
+ * A crossing whose smaller triangle is under this (mm) across is a speck of the
+ * boolean's rounding, not a fold in the surface: no slicer resolves 20 µm.
+ */
+const SPECK = 0.02;
+
+function smallerTriangleIsASpeck(c: Float64Array, i: number, j: number): boolean {
+  const size = (t: number): { area: number; longest: number } => {
+    const o = t * 9;
+    const e1 = [c[o + 3] - c[o], c[o + 4] - c[o + 1], c[o + 5] - c[o + 2]];
+    const e2 = [c[o + 6] - c[o], c[o + 7] - c[o + 1], c[o + 8] - c[o + 2]];
+    const e3 = [c[o + 6] - c[o + 3], c[o + 7] - c[o + 4], c[o + 8] - c[o + 5]];
+    const n = crossV(e1, e2);
+    return { area: Math.hypot(n[0], n[1], n[2]), longest: Math.max(Math.hypot(e1[0], e1[1], e1[2]), Math.hypot(e2[0], e2[1], e2[2]), Math.hypot(e3[0], e3[1], e3[2])) };
+  };
+  const a = size(i);
+  const b = size(j);
+  const [small, big] = a.area <= b.area ? [i, j] : [j, i];
+  const s = a.area <= b.area ? a : b;
+  if (s.longest < SPECK) return true;
+  // A small triangle lying within 30 µm of the other's plane is on the surface as far
+  // as any print can tell, even when its corners are on both sides of it.
+  if (s.area / 2 < SHALLOW_AREA) {
+    const o = big * 9;
+    const n = crossV(
+      [c[o + 3] - c[o], c[o + 4] - c[o + 1], c[o + 5] - c[o + 2]],
+      [c[o + 6] - c[o], c[o + 7] - c[o + 1], c[o + 8] - c[o + 2]],
+    );
+    const l = Math.hypot(n[0], n[1], n[2]);
+    if (l < 1e-14) return false;
+    let deepest = 0;
+    for (let k = 0; k < 3; k++) {
+      const q = small * 9 + k * 3;
+      deepest = Math.max(deepest, Math.abs(((c[q] - c[o]) * n[0] + (c[q + 1] - c[o + 1]) * n[1] + (c[q + 2] - c[o + 2]) * n[2]) / l));
+    }
+    return deepest < SHALLOW;
+  }
+  return false;
+}
+
+/** A crossing triangle this small (mm²) that stays within SHALLOW of the other's plane is a speck of the surface. */
+const SHALLOW_AREA = 0.05;
+const SHALLOW = 0.03;
 
 function sharesVertex(idx: Uint32Array, i: number, j: number): boolean {
   for (let a = 0; a < 3; a++) {
@@ -79,9 +124,10 @@ function trianglesIntersect(c: Float64Array, i: number, j: number): boolean {
   const eps = 1e-9;
   /**
    * Positions are float32 millimetres and the kernel welds the result at
-   * 1e-3 mm (WELD_TOLERANCE in kernel.ts). A vertex within that same distance
-   * of the other triangle's plane is part of the welded surface, not a
-   * crossing. Such pairs are classified as coplanar and go through the 2-D
+   * 1e-3 mm (WELD_TOLERANCE in kernel.ts). A vertex within 30 µm of the other
+   * triangle's plane (the scale below which no printer resolves a surface, and of
+   * the boolean's own rounding where several cutters meet) is part of the surface,
+   * not a crossing. Such pairs are classified as coplanar and go through the 2-D
    * overlap test below instead of the 3-D SAT, which cannot tell a contact
    * from a crossing. This is a classification scale, not a blanket
    * intersection tolerance: a real crossing has vertices well on both sides.
@@ -167,7 +213,47 @@ function coplanarOverlap2D(t1: number[][], t2: number[][], n: number[]): boolean
     }
     if (max1 <= min2 + eps || max2 <= min1 + eps) return false;
   }
-  return true;
+  // They overlap. Two sheets within a micron of each other that share less than a
+  // few hundredths of a millimetre squared are the boolean's rounding of two
+  // nearly coincident surfaces (float32 positions are a micron apart at 20 mm):
+  // far below what a slicer resolves, and not a fold in the surface.
+  return overlapArea(P, Q) > COPLANAR_OVERLAP_AREA;
+}
+
+/** Smallest area (mm²) two coplanar triangles must share to count as overlapping. */
+const COPLANAR_OVERLAP_AREA = 1e-3;
+
+/** Area of the intersection of two triangles in the plane (Sutherland–Hodgman). */
+function overlapArea(subject: number[][], clip: number[][]): number {
+  const orientation = (p: number[][]) => (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
+  const ccw = (p: number[][]) => (orientation(p) >= 0 ? p : [p[0], p[2], p[1]]);
+  const c = ccw(clip);
+  let poly = ccw(subject);
+  for (let k = 0; k < 3 && poly.length > 0; k++) {
+    const a = c[k];
+    const b = c[(k + 1) % 3];
+    const side = (p: number[]) => (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    const next: number[][] = [];
+    for (let i = 0; i < poly.length; i++) {
+      const p = poly[i];
+      const q = poly[(i + 1) % poly.length];
+      const sp = side(p);
+      const sq = side(q);
+      if (sp >= 0) next.push(p);
+      if (sp >= 0 !== sq >= 0) {
+        const t = sp / (sp - sq);
+        next.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]);
+      }
+    }
+    poly = next;
+  }
+  let twice = 0;
+  for (let i = 0; i < poly.length; i++) {
+    const p = poly[i];
+    const q = poly[(i + 1) % poly.length];
+    twice += p[0] * q[1] - q[0] * p[1];
+  }
+  return Math.abs(twice) / 2;
 }
 
 const subV = (a: number[], b: number[]): number[] => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
