@@ -6,30 +6,76 @@ import { parseStl } from '../io/stl';
 import { keyA, keyB, orderEdges } from '../topo/edgeOrder';
 import type { MeshData } from '../types';
 import { removeDuplicateFaces } from './repair';
-import { makeCube, subdividedCube } from './testMeshes';
+import { combineMeshes, duplicateVertices, invertMesh, makeCube, subdividedCube } from './testMeshes';
 
-/** The string-keyed definition `removeDuplicateFaces` replaced. */
+/**
+ * The string-keyed definition `removeDuplicateFaces` replaced: the first of a face wins, and
+ * a face that comes back the other way round cancels the one kept (an internal wall), unless
+ * almost every face is paired like that (a surface written double-sided).
+ */
 function referenceDedupe(indices: Uint32Array): number[] {
-  const seen = new Set<string>();
-  const keep: number[] = [];
-  for (let i = 0; i < indices.length; i += 3) {
-    const key = [indices[i], indices[i + 1], indices[i + 2]].sort((a, b) => a - b).join(',');
-    if (seen.has(key)) continue;
-    seen.add(key);
-    keep.push(indices[i], indices[i + 1], indices[i + 2]);
-  }
-  return keep;
+  /** the sorted triple, and whether sorting it took an odd number of swaps (the same network as the implementation, so a triangle that uses a vertex twice agrees too) */
+  const sortedOf = (t: number): { key: string; odd: number } => {
+    const v = [indices[t * 3], indices[t * 3 + 1], indices[t * 3 + 2]];
+    let odd = 0;
+    for (const [i, j] of [[0, 1], [1, 2], [0, 1]]) {
+      if (v[i] > v[j]) {
+        [v[i], v[j]] = [v[j], v[i]];
+        odd ^= 1;
+      }
+    }
+    return { key: v.join(','), odd };
+  };
+  const run = (cancel: boolean): { keep: boolean[]; cancelled: number } => {
+    const state = new Map<string, { t: number; odd: number }>(); // key -> kept triangle
+    const keep: boolean[] = [];
+    let cancelled = 0;
+    for (let t = 0; t < indices.length / 3; t++) {
+      const { key, odd } = sortedOf(t);
+      const kept = state.get(key);
+      keep[t] = false;
+      if (kept === undefined) {
+        state.set(key, { t, odd });
+        keep[t] = true;
+        continue;
+      }
+      if (cancel && keep[kept.t] && kept.odd !== odd) {
+        keep[kept.t] = false;
+        cancelled++;
+        state.delete(key);
+      }
+    }
+    return { keep, cancelled };
+  };
+  const total = indices.length / 3;
+  let result = run(true);
+  if (result.cancelled * 2 >= 0.9 * total) result = run(false);
+  const out: number[] = [];
+  for (let t = 0; t < total; t++) if (result.keep[t]) out.push(indices[t * 3], indices[t * 3 + 1], indices[t * 3 + 2]);
+  return out;
 }
 
 describe('duplicate faces', () => {
-  it('keeps the first of a face, whichever way round or from whichever corner it repeats', () => {
+  it('keeps the first of a face from whichever corner it repeats, and lets a face that comes back the other way round cancel it', () => {
     const mesh: MeshData = {
       positions: new Float32Array(15),
       indices: Uint32Array.from([0, 1, 2, 2, 0, 1, 1, 0, 2, 0, 1, 3, 3, 4, 0, 0, 3, 4]),
     };
     const result = removeDuplicateFaces(mesh);
+    // (0,1,2) is repeated from another corner, then met the other way round: it and its
+    // copies go (an internal wall); (3,4,0) is repeated from another corner: one stays
+    expect(result.removed).toBe(4);
+    expect(Array.from(result.mesh.indices)).toEqual([0, 1, 3, 3, 4, 0]);
+  });
+
+  it('keeps one of each face of a surface written double-sided, instead of cancelling it all', () => {
+    const mesh: MeshData = {
+      positions: new Float32Array(15),
+      indices: Uint32Array.from([0, 1, 2, 2, 1, 0, 0, 2, 3, 3, 2, 0, 3, 2, 4, 4, 2, 3]),
+    };
+    const result = removeDuplicateFaces(mesh);
     expect(result.removed).toBe(3);
-    expect(Array.from(result.mesh.indices)).toEqual([0, 1, 2, 0, 1, 3, 3, 4, 0]);
+    expect(Array.from(result.mesh.indices)).toEqual([0, 1, 2, 0, 2, 3, 3, 2, 4]);
   });
 
   it('returns the same mesh when nothing repeats', () => {
@@ -117,5 +163,111 @@ describe('triangles wound the wrong way', () => {
     const inside = analyzeMesh(flipEvery(makeCube(10), 1), 'cube');
     expect(inside.meta.watertight).toBe(true);
     expect(inside.meta.volume).toBeCloseTo(1000, 6);
+  });
+});
+
+describe('damaged files', () => {
+  /** every corner of every triangle moved by up to `amplitude` on each axis, like coordinates rounded in different ways */
+  function shaken(mesh: MeshData, amplitude: number): MeshData {
+    const soup = duplicateVertices(mesh);
+    let seed = 12345;
+    const next = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 4294967296 - 0.5;
+    };
+    for (let i = 0; i < soup.positions.length; i++) soup.positions[i] += 2 * amplitude * next();
+    return soup;
+  }
+
+  it.each([3e-4, 1e-3])('welds the corners of a cube that are %d mm apart, not drops it as debris', (amplitude) => {
+    // Corners that belong together differed by more than the weld tolerance: every seam
+    // was a crack, the cracks left eight open shells, and the repair dropped all of them
+    // as tiny components (a cube with no volume).
+    const repaired = analyzeMesh(shaken(makeCube(20), amplitude), 'shaken');
+    expect(repaired.meta.watertight).toBe(true);
+    expect(repaired.meta.triangles).toBe(12);
+    expect(repaired.meta.volume).toBeCloseTo(8000, -1);
+    expect(repaired.repairs.find((record) => record.code === 'weld')?.detail).toContain('apart');
+    expect(repaired.repairs.some((record) => record.code === 'shell')).toBe(false);
+  });
+
+  it('leaves a clean file alone with the usual weld (nothing looser)', () => {
+    const repaired = analyzeMesh(duplicateVertices(makeCube(20)), 'soup');
+    expect(repaired.repairs.find((record) => record.code === 'weld')?.detail).not.toContain('apart');
+    expect(repaired.meta.volume).toBeCloseTo(8000, 6);
+  });
+
+  it('joins a face cut finer than its neighbour (a T-junction) by splitting the neighbour', () => {
+    // The top face's triangle (4, 5, 6) is cut at the midpoint of edge 5-6; the right face keeps
+    // that edge whole. The open edge, and the sliver a fan would close it with, are not a hole.
+    const cube = makeCube(10);
+    const positions = new Float32Array(cube.positions.length + 3);
+    positions.set(cube.positions);
+    const p5 = [10, 0, 10];
+    const p6 = [10, 10, 10];
+    positions.set([(p5[0] + p6[0]) / 2, (p5[1] + p6[1]) / 2, (p5[2] + p6[2]) / 2], 8 * 3);
+    const indices = Array.from(cube.indices);
+    // triangle 2 is (4, 5, 6): replace it by (4, 5, m) and (4, m, 6)
+    indices.splice(2 * 3, 3, 4, 5, 8, 4, 8, 6);
+    const repaired = analyzeMesh({ positions, indices: Uint32Array.from(indices) }, 't-junction');
+    expect(repaired.meta.watertight).toBe(true);
+    expect(repaired.meta.boundaryEdges).toBe(0);
+    expect(repaired.meta.volume).toBeCloseTo(1000, 6);
+    expect(repaired.repairs.find((record) => record.code === 'hole')?.detail).toContain('T-junction');
+  });
+
+  it('fills the hole of two triangles that meet at a cube edge with the faces that were there', () => {
+    // Triangles 2 (top) and 11 (right) share the cube's edge 5-6. A fan to the loop's
+    // centroid, or the other diagonal, cut the corner off the cube.
+    const cube = makeCube(10);
+    const indices = Array.from(cube.indices);
+    indices.splice(11 * 3, 3);
+    indices.splice(2 * 3, 3);
+    const repaired = analyzeMesh({ positions: cube.positions, indices: Uint32Array.from(indices) }, 'corner-hole');
+    expect(repaired.meta.watertight).toBe(true);
+    expect(repaired.meta.volume).toBeCloseTo(1000, 6);
+    expect(repaired.meta.triangles).toBe(12);
+    expect(repaired.meta.vertices).toBe(8);
+  });
+
+  it('pulls two cubes that touch along one edge apart into two closed shells', () => {
+    // Four triangles on the edge they share: no solid has that, and the mesh was refused as
+    // "not watertight" (and its second cube turned the wrong way round while it was at it).
+    const repaired = analyzeMesh(combineMeshes(makeCube(10), makeCube(10, [10, 10, 0])), 'edge-touch');
+    expect(repaired.meta.watertight).toBe(true);
+    expect(repaired.meta.nonManifoldEdges).toBe(0);
+    expect(repaired.meta.volume).toBeCloseTo(2000, 6);
+    expect(repaired.meta.shells).toBe(2);
+    expect(repaired.meta.flippedTriangles).toBe(0);
+    expect(repaired.repairs.find((record) => record.code === 'nonManifold')?.detail).toContain('along 1 edge');
+  });
+
+  it('drops a fin: a triangle that stands on the edge of a closed part', () => {
+    const cube = makeCube(10);
+    const positions = new Float32Array(cube.positions.length + 3);
+    positions.set(cube.positions);
+    positions.set([20, 5, 5], cube.positions.length); // vertex 8, away from the part
+    // vertices 5 and 6 are the top edge at x = 10, y = 0 .. 10
+    const indices = Uint32Array.from([...cube.indices, 5, 6, 8]);
+    const repaired = analyzeMesh({ positions, indices }, 'fin');
+    expect(repaired.meta.watertight).toBe(true);
+    expect(repaired.meta.volume).toBeCloseTo(1000, 6);
+    expect(repaired.meta.triangles).toBe(12);
+  });
+
+  it('merges two cubes that share a whole face, wall and all, into one box', () => {
+    // The face they share is two triangles in each cube, the same two the other way round:
+    // an internal wall. One copy kept left a non-manifold edge all round it.
+    const repaired = analyzeMesh(combineMeshes(makeCube(10), makeCube(10, [10, 0, 0])), 'shared-face');
+    expect(repaired.meta.watertight).toBe(true);
+    expect(repaired.meta.volume).toBeCloseTo(2000, 6);
+    expect(repaired.meta.shells).toBe(1);
+    expect(repaired.meta.triangles).toBe(20);
+  });
+
+  it('keeps an inside-out solid beside a sound one as a second shell, with no volume lost', () => {
+    const repaired = analyzeMesh(combineMeshes(makeCube(10), invertMesh(makeCube(10, [30, 0, 0]))), 'two');
+    expect(repaired.meta.volume).toBeCloseTo(2000, 6);
+    expect(repaired.meta.shells).toBe(2);
   });
 });

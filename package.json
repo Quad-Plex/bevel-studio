@@ -1,7 +1,7 @@
 {
   "name": "bevel-studio",
   "private": true,
-  "version": "0.9.1",
+  "version": "0.9.2",
   "type": "module",
   "description": "Local-first STL bevel editor: mark edges, dial in a fillet, export a clean mesh.",
   "license": "MIT",
@@ -25,6 +25,7 @@
     "test": "vitest run",
     "acceptance": "tsx tools/acceptance.ts",
     "stress": "tsx tools/stress.ts",
+    "hostile": "tsx tools/hostile.ts",
     "bench": "tsx tools/bench-1m.ts",
     "tauri": "tauri",
     "desktop": "node tools/build-desktop.mjs",

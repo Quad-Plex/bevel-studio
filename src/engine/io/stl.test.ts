@@ -158,6 +158,49 @@ describe('STL parser', () => {
     expect(parsed.triangles).toBe(1);
   });
 
+  it('keeps the rest of an ASCII file whose facet has nan or inf in it, as one dropped triangle', () => {
+    // The vertex line did not match the number pattern, so every vertex after it moved up
+    // by one and the whole file was refused as "not a multiple of 3 triangles".
+    const facet = (a: string, b: string, c: string) =>
+      ` facet normal 0 0 1\n  outer loop\n   vertex ${a}\n   vertex ${b}\n   vertex ${c}\n  endloop\n endfacet\n`;
+    const text =
+      'solid x\n' +
+      facet('0 0 0', '1 0 0', '0 1 0') +
+      facet('0 0 0', 'nan 0 0', '0 1 1') +
+      facet('2 0 0', '3 0 0', '-nan(ind) 1 0') +
+      facet('4 0 0', '5 0 0', 'inf 1 0') +
+      facet('6 0 0', '7 0 0', '6 1 0') +
+      'endsolid x\n';
+    const bytes = new TextEncoder().encode(text);
+    const parsed = parseStl(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+    expect(parsed.format).toBe('ascii');
+    expect(parsed.triangles).toBe(5);
+    // the two good triangles keep their corners where they were
+    const p = parsed.mesh.positions;
+    expect(Array.from(p.slice(0, 3))).toEqual([0, 0, 0]);
+    expect(p[parsed.mesh.indices[12] * 3]).toBe(6);
+  });
+
+  it('does not read a solid whose name has the word vertex in it as a vertex', () => {
+    const text =
+      'solid Vertex Colored Model\r\n facet normal 0 0 1\r\n  outer loop\r\n\tvertex\t0 0 0\r\n   vertex 1 0 0\r\n' +
+      '   VERTEX 0 1 0\r\n  endloop\r\n endfacet\r\nendsolid Vertex Colored Model\r\n';
+    const bytes = new TextEncoder().encode(text);
+    const parsed = parseStl(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+    expect(parsed.format).toBe('ascii');
+    expect(parsed.triangles).toBe(1);
+    expect(Array.from(parsed.mesh.positions)).toEqual([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  });
+
+  it('reads an ASCII file that has a whole facet on one line', () => {
+    const text =
+      'solid compact\nfacet normal 0 0 1 outer loop vertex 0 0 0 vertex 1 0 0 vertex 0 1 0 endloop endfacet\n' +
+      'facet normal 0 0 1 outer loop vertex 1 0 0 vertex 1 1 0 vertex 0 1 0 endloop endfacet\nendsolid compact\n';
+    const bytes = new TextEncoder().encode(text);
+    const parsed = parseStl(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+    expect(parsed.triangles).toBe(2);
+  });
+
   it('reports a file with neither facets nor a binary body', () => {
     const bytes = new TextEncoder().encode('solid empty\nendsolid empty\n');
     expect(() =>

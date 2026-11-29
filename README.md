@@ -42,7 +42,9 @@ desktop app, or in the browser.
 
 1. **Open a model.** Drop an STL into the window, press <kbd>Ctrl</kbd>+<kbd>O</kbd>,
    or try the sample hook. Binary and ASCII files both work. Small damage (flipped
-   or duplicate faces, tiny holes) is repaired on the way in and listed afterwards.
+   or duplicate faces, tiny holes, T-junctions, corners that do not quite meet) is
+   repaired on the way in and listed afterwards; shells that overlap or touch are merged
+   into one solid, and a hollow part keeps its cavity.
 2. **Pick the edges.** The outside edges worth rounding are selected for you. A
    brush adds more: click or drag to add, right-click to remove. Hold
    <kbd>Space</kbd> to rotate the view without leaving the brush.

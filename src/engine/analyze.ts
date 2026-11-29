@@ -40,7 +40,8 @@ export function analyzeParsedStl(
     const existing = result.repairs.find((record) => record.code === 'weld');
     if (existing) {
       existing.count += parsed.weldedVertices;
-      existing.detail = `welded ${existing.count} duplicate vertices`;
+      // a looser weld than the usual one says so itself, and keeps saying it
+      if (!existing.detail.includes('apart')) existing.detail = `welded ${existing.count} duplicate vertices`;
     } else {
       result.repairs.unshift({
         code: 'weld',
@@ -84,6 +85,14 @@ function buildWarnings(meta: MeshMeta, stats: RepairStats): MeshWarning[] {
     });
   }
 
+  if (stats.holesCrossing > 0) {
+    warnings.push({
+      code: 'holesCrossing',
+      severity: 'warning',
+      message: `${stats.holesCrossing} closed ${stats.holesCrossing === 1 ? 'hole crosses' : 'holes cross'} the surface round ${stats.holesCrossing === 1 ? 'it' : 'them'}: too large to guess how the part continued. Check ${stats.holesCrossing === 1 ? 'it' : 'them'} in another tool if the bevel next to ${stats.holesCrossing === 1 ? 'it' : 'them'} looks wrong.`,
+    });
+  }
+
   if (stats.holesUnresolved > 0) {
     warnings.push({
       code: 'holes',
@@ -92,11 +101,21 @@ function buildWarnings(meta: MeshMeta, stats: RepairStats): MeshWarning[] {
     });
   }
 
-  if (meta.shells > 1) {
+  // an enclosed cavity is a shell of its own, but it is part of one solid
+  const solids = meta.shells - stats.cavities;
+  if (solids > 1) {
     warnings.push({
       code: 'shells',
       severity: 'warning',
-      message: `Mesh contains ${meta.shells} separate shells; bevels apply to all of them.`,
+      message: `Mesh contains ${solids} separate shells; bevels apply to all of them.`,
+    });
+  }
+
+  if (stats.cavities > 0) {
+    warnings.push({
+      code: 'cavities',
+      severity: 'info',
+      message: `Mesh is hollow: ${stats.cavities} enclosed ${stats.cavities === 1 ? 'cavity' : 'cavities'} left in place.`,
     });
   }
 

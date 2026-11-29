@@ -273,7 +273,8 @@ function buildNotes(
   for (const warning of imported) add(`import:${warning.code}`, warning.severity, warning.message);
 
   for (const repair of repairs) {
-    if (repair.code === 'weld') continue;
+    // the routine weld of duplicate corners is not news; a looser one that moved vertices is
+    if (repair.code === 'weld' && !repair.detail.includes('apart')) continue;
     add(`repair:${repair.code}`, 'info', `Repaired on import: ${repair.detail}.`);
   }
 

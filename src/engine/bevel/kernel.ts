@@ -28,6 +28,7 @@ import { BAND, linkChains, planBevel, type PlannedSweep, type PlannedWrap } from
 import { countSelfIntersections } from './selfIntersection';
 import { countInsideFacingFast } from './insideFacing';
 import { stitchSteps } from './stitch';
+import { cleanSlivers } from './slivers';
 import {
   add,
   buildChainSweep,
@@ -121,6 +122,8 @@ export interface BevelKernelOptions {
   rimCanal?: boolean;
   /** Set false to keep the hairline steps between cutter surfaces (see stitch.ts); diagnostics only. */
   stitch?: boolean;
+  /** Set false to keep the sliver triangles the cuts leave (see slivers.ts); diagnostics only. */
+  slivers?: boolean;
 }
 
 /**
@@ -131,6 +134,12 @@ export interface BevelKernelOptions {
  * (see `crossingsChecked`).
  */
 export const CHECK_MAX_TRIANGLES = 20_000;
+
+/**
+ * The slivers of a result are only taken out of ones of up to this many triangles: it is a
+ * matter of tidiness, and on a million triangles it cost four seconds of a live preview.
+ */
+const SLIVER_MAX_TRIANGLES = 60_000;
 
 /** How much narrower the whole bevel is tried when the full width still crosses itself. */
 const NARROWER = [0.97, 0.6, 0.4, 0.2];
@@ -292,9 +301,19 @@ function safeStatus(m: Manifold): ErrorStatus {
   }
 }
 
+/** The absolute volume (0 when it cannot be read): see `signedVolumeOf` for a cavity's wall. */
 function safeVolume(m: Manifold): number {
   try {
     return Math.abs(m.volume());
+  } catch {
+    return 0;
+  }
+}
+
+/** The volume with its sign: the wall of a cavity (a shell wound inward) is negative. */
+function signedVolumeOf(m: Manifold): number {
+  try {
+    return m.volume();
   } catch {
     return 0;
   }
@@ -380,6 +399,54 @@ function bevelMask(faceIds: Uint32Array | null, triangles: number): Uint8Array |
   const mask = new Uint8Array(triangles);
   for (let i = 0; i < triangles; i++) mask[i] = faceIds[i] === BASE_FACE_ID ? 0 : 1;
   return mask;
+}
+
+/** Parts of this many triangles or fewer are looked at for overlapping shells; a larger one is left as it is. */
+const MERGE_MAX_TRIANGLES = 300_000;
+
+/**
+ * Solids that overlap or touch, as one: a file that holds several shells which share
+ * space (an assembly exported without a boolean union, a part and the block fitted into
+ * it, two boxes stacked) is not one solid, and a bevel of the outline of such a pile
+ * crosses itself wherever one shell's surface is inside another's. Returns the union as
+ * a mesh and how many shells it took, or null when nothing needs merging: one shell,
+ * shells that are apart, a cavity among them (the union would fill it in; those are
+ * left as they are), or a mesh that is too large to be worth it.
+ */
+export function mergeShells(mesh: MeshData): { mesh: MeshData; merged: number } | null {
+  if (!isKernelReady() || mesh.indices.length / 3 > MERGE_MAX_TRIANGLES) return null;
+  const instance = requireWasm();
+  let whole: Manifold | null = null;
+  let parts: Manifold[] = [];
+  let united: Manifold | null = null;
+  try {
+    whole = meshToManifold(mesh);
+    if (safeStatus(whole) !== 'NoError') return null;
+    parts = whole.decompose();
+    if (parts.length < 2 || parts.some((part) => signedVolumeOf(part) <= 0)) return null;
+    // shells whose boxes do not meet cannot share space: the common case of parts side by side
+    const boxes = parts.map((part) => part.boundingBox());
+    const meets = (a: (typeof boxes)[number], b: (typeof boxes)[number]) =>
+      [0, 1, 2].every((k) => a.min[k] <= b.max[k] + 1e-6 && b.min[k] <= a.max[k] + 1e-6);
+    let near = false;
+    for (let i = 0; i < boxes.length && !near; i++) for (let j = i + 1; j < boxes.length; j++) if (meets(boxes[i], boxes[j])) near = true;
+    if (!near) return null;
+    united = instance.Manifold.union(parts);
+    if (safeStatus(united) !== 'NoError') return null;
+    const shells = united.decompose();
+    const count = shells.length;
+    for (const shell of shells) free(shell);
+    // One shell or more per part and the same volume: they only touched at a point or an edge.
+    const total = parts.reduce((sum, part) => sum + signedVolumeOf(part), 0);
+    if (count >= parts.length && Math.abs(signedVolumeOf(united) - total) <= 1e-9 * total) return null;
+    return { mesh: manifoldToMesh(united), merged: parts.length - count };
+  } catch {
+    return null;
+  } finally {
+    for (const part of parts) free(part);
+    free(united);
+    free(whole);
+  }
 }
 
 /**
@@ -581,11 +648,11 @@ interface Attempt extends CleanupResult {
 }
 
 /** Drop zero-volume fragments, weld at 1e-3 and rebuild the Manifold. */
-function cleanup(raw: Manifold, baseVolume: number, instance: ManifoldToplevel, stitchStep = 0): CleanupResult {
+function cleanup(raw: Manifold, baseVolume: number, instance: ManifoldToplevel, stitchStep = 0, tidy = true): CleanupResult {
   const parts = raw.decompose();
   // Every handle made here that the result does not carry is released when this
   // returns: they are WASM allocations the garbage collector cannot see.
-  const result = cleanupParts(raw, parts, baseVolume, instance, stitchStep);
+  const result = cleanupParts(raw, parts, baseVolume, instance, stitchStep, tidy);
   for (const part of parts) if (part !== result.manifold) free(part);
   return result;
 }
@@ -596,6 +663,7 @@ function cleanupParts(
   baseVolume: number,
   instance: ManifoldToplevel,
   stitchStep: number,
+  tidy: boolean,
 ): CleanupResult {
   const eps = Math.max(1e-9, Math.abs(baseVolume) * 1e-9);
   const keep: Manifold[] = [];
@@ -604,9 +672,20 @@ function cleanupParts(
   }
 
   let out: Manifold;
+  let ownsOut = false;
   if (keep.length === 0) out = raw;
   else if (keep.length === 1) out = keep[0];
-  else out = instance.Manifold.union(keep);
+  else if (keep.some((part) => signedVolumeOf(part) < 0)) {
+    // A cavity: its wall is a shell of negative volume, and the union of it with the
+    // solid round it is that solid alone (`compose` reads a hollow part as its outer
+    // shell too), so the void went with every bevel of a hollow part. The result as it
+    // is keeps it. (Other results are united as before: that is not a no-op, and a
+    // twisted box's result crossed itself without it.)
+    out = raw;
+  } else {
+    out = instance.Manifold.union(keep);
+    ownsOut = true;
+  }
 
   // CSG leaves the exact input surface untouched; the weld below merges the
   // sub-micron T-junction vertices. A global `simplify()` was tried and
@@ -680,8 +759,51 @@ function cleanupParts(
         } else free(trial);
       }
     }
+    // Flip and collapse the slivers the cuts left (see slivers.ts), on the same terms: still a
+    // valid solid of the same volume, and no more crossings or inward-facing triangles.
+    if (tidy && final.mesh.indices.length / 3 <= SLIVER_MAX_TRIANGLES) {
+      const mask = final.faceIds ? bevelMask(final.faceIds, final.mesh.indices.length / 3) ?? null : null;
+      const tidied = cleanSlivers(final.mesh.positions, final.mesh.indices, mask);
+      if (tidied) {
+        let ids: Uint32Array | null = null;
+        if (final.faceIds) {
+          ids = new Uint32Array(tidied.indices.length / 3);
+          let n = 0;
+          for (let t = 0; t < tidied.keep.length; t++) if (tidied.keep[t]) ids[n++] = final.faceIds[t];
+        }
+        let trial: Manifold | null = null;
+        try {
+          trial = new instance.Manifold(
+            new instance.Mesh({ numProp: 3, vertProperties: tidied.positions, triVerts: tidied.indices, ...(ids ? { faceID: ids } : {}) }),
+          );
+        } catch {
+          trial = null;
+        }
+        const volume = safeVolume(rebuilt);
+        let accepted =
+          trial !== null &&
+          safeStatus(trial) === 'NoError' &&
+          Math.abs(safeVolume(trial) - volume) <= Math.max(0.02 * Math.abs(baseVolume - volume), 1e-6 * volume);
+        let tidiedMesh: ReturnType<typeof manifoldToMeshWithFaces> | null = null;
+        if (accepted && trial) {
+          tidiedMesh = manifoldToMeshWithFaces(trial);
+          // Flips alone move nothing (the same four corners are joined the other way), so only
+          // the collapses, which move corners by microns, are checked for what they might cross.
+          if (tidied.collapsed > 0) {
+            const defects = (m: MeshData): number =>
+              m.indices.length / 3 > CHECK_MAX_TRIANGLES ? 0 : countSelfIntersections(m) + countInsideFacingFast(m);
+            if (defects(tidiedMesh.mesh) > defects(final.mesh)) accepted = false;
+          }
+        }
+        if (accepted && trial && tidiedMesh) {
+          free(rebuilt);
+          rebuilt = trial;
+          final = tidiedMesh;
+        } else free(trial);
+      }
+    }
     // The union of several shells is ours alone; a part is freed by `cleanup`.
-    if (keep.length > 1) free(out);
+    if (ownsOut) free(out);
     return {
       manifold: rebuilt,
       mesh: final.mesh,
@@ -1119,7 +1241,7 @@ function bevelOnce(
 
     let cleaned: CleanupResult;
     try {
-      cleaned = cleanup(raw, volumeBefore, instance, stitchStep);
+      cleaned = cleanup(raw, volumeBefore, instance, stitchStep, options.slivers !== false);
     } catch (error) {
       let rawMesh: MeshData;
       try {
@@ -1594,15 +1716,21 @@ function endRegion(chain: PlannedSweep[], end: 0 | 1): Manifold {
         );
   const depth = trimReach(run[0], 0);
   const boxes: Manifold[] = [];
+  const covered = coveredEdges(run, depth);
+  const clearance = legClearance(run, covered, depth);
   let travelled = 0;
-  for (let i = 0; i < run.length && travelled < depth && boxes.length < MAX_REGION_BOXES; i++) {
+  for (let i = 0; i < covered; i++) {
     const s = run[i];
     const ab = sub(s.b, s.a);
     const L = len(ab);
     if (!(L > 1e-9)) continue;
     const d = unit(ab);
     const r = Math.max(s.radiusA, s.radiusB);
-    const side = 3 * r * (footprintFactor(s.n1, s.n2) + BAND + 1);
+    // Never wider than the room the chain leaves itself: where it doubles back (the two
+    // inner edges of a slot joined round the root by their fillet's rim), the plane of
+    // one leg's end would otherwise cut the other leg's cutter away, over the length of
+    // the box, and leave a flap of the unbeveled edge standing there.
+    const side = Math.min(3 * r * (footprintFactor(s.n1, s.n2) + BAND + 1), Math.max(clearance, 1.25 * lateralReach(s)));
     const overlap = 0.5 * side;
     const t0 = i === 0 ? -(s.extendA + overlap) : -overlap;
     boxes.push(orientedBox(s.a, d, t0, Math.min(L, depth - travelled), side));
@@ -1612,6 +1740,91 @@ function endRegion(chain: PlannedSweep[], end: 0 | 1): Manifold {
   const region = requireWasm().Manifold.union(boxes);
   for (const box of boxes) free(box);
   return region;
+}
+
+/** A chain end's trim planes stop acting on the chain once it has turned this far from the end edge (see `coveredEdges`). */
+const TURN_LIMIT = (50 * Math.PI) / 180;
+
+/**
+ * How many of a run's first edges the region of its end's trim planes follows: those
+ * within `depth` along the chain, up to the point where the chain has turned away from
+ * its first edge. A plane made for the end of one edge (a mitre plane at a slot's corner,
+ * say) is a wall that edge's own continuation does not cross; a chain that has turned a
+ * corner and run back along the other side of that corner does cross it, and the plane
+ * cut a bevel's length out of the next tooth of a comb.
+ */
+function coveredEdges(run: PlannedSweep[], depth: number): number {
+  let first: Vec3 | null = null;
+  let travelled = 0;
+  let count = 0;
+  for (let i = 0; i < run.length && travelled < depth && count < MAX_REGION_BOXES; i++) {
+    const ab = sub(run[i].b, run[i].a);
+    const L = len(ab);
+    if (!(L > 1e-9)) {
+      count++;
+      continue;
+    }
+    const d = unit(ab);
+    if (first === null) first = d;
+    else if (dot(d, first) < Math.cos(TURN_LIMIT)) break;
+    travelled += L;
+    count++;
+  }
+  return count;
+}
+
+/** How far from its edge a sweep's cutter reaches sideways (its band feet included). */
+function lateralReach(s: PlannedSweep): number {
+  return Math.max(s.radiusA, s.radiusB) * (footprintFactor(s.n1, s.n2) + BAND + 0.1);
+}
+
+/** Distance from `p` to the segment `a`-`b`, and where along it (0..1) the nearest point lies. */
+function nearestOnSegment(p: Vec3, a: Vec3, b: Vec3): { distance: number; t: number } {
+  const ab = sub(b, a);
+  const l2 = dot(ab, ab);
+  const t = l2 > 0 ? Math.max(0, Math.min(1, dot(sub(p, a), ab) / l2)) : 0;
+  const q: Vec3 = [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t];
+  return { distance: len(sub(p, q)), t };
+}
+
+/**
+ * How close the stretch of a chain within `depth` of its end (the part its trim
+ * planes act on) comes to a far stretch of the same chain: a chain that doubles back,
+ * like the two inner edges of a slot joined round the root by their fillet's rim, lays
+ * its far leg beside its end. The result is the half-width a region around the end may
+ * have before it reaches that leg's cutter (Infinity when no leg comes back). A stretch
+ * that merely continues on from the covered one is not a leg: it is as far along the
+ * chain as it is far away.
+ */
+function legClearance(run: PlannedSweep[], covered: number, depth: number): number {
+  const startAt: number[] = [];
+  let total = 0;
+  for (const s of run) {
+    startAt.push(total);
+    total += len(sub(s.b, s.a));
+  }
+  let clearance = Infinity;
+  for (let i = 0; i < covered; i++) {
+    const own = run[i];
+    const L = len(sub(own.b, own.a));
+    if (!(L > 1e-9)) continue;
+    const upTo = Math.min(1, (depth - startAt[i]) / L);
+    for (let k = 0; k <= 4; k++) {
+      const t = (upTo * k) / 4;
+      const p: Vec3 = [own.a[0] + (own.b[0] - own.a[0]) * t, own.a[1] + (own.b[1] - own.a[1]) * t, own.a[2] + (own.b[2] - own.a[2]) * t];
+      const alongP = startAt[i] + t * L;
+      for (let j = i + 1; j < run.length; j++) {
+        const far = run[j];
+        const Lj = len(sub(far.b, far.a));
+        if (!(Lj > 1e-9) || startAt[j] + Lj <= depth) continue;
+        const hit = nearestOnSegment(p, far.a, far.b);
+        const alongHit = startAt[j] + hit.t * Lj;
+        if (alongHit <= depth || alongHit - alongP < 1.4 * hit.distance + lateralReach(own)) continue;
+        clearance = Math.min(clearance, hit.distance - 1.1 * lateralReach(far));
+      }
+    }
+  }
+  return clearance;
 }
 
 /** Box along `d` from `t0` to `t1` past `origin`, `half` to either side. */

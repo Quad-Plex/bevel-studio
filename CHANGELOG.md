@@ -6,6 +6,115 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.2] — 2026-11-29
+
+A survey of the bevel on shapes the stress harness does not cover (hairpin slots, combs,
+fine tessellation, thin walls, knife edges, hollow parts) and on deliberately damaged
+files (holes, T-junctions, noise between corners, inside-out, overlapping and touching
+shells, `nan` in the file) found three bevels that left stretches of an edge unrounded or a
+pimple of the fillet standing, and nine ways a file was misread or a result left rough. All of
+them are fixed; the reference hook keeps its volumes (`npm run acceptance`: 12 828.21 and
+12 842.84 mm³, six triangles fewer) and `npm run stress` (30 seeds per shape, Auto-limit on,
+1 170 runs) still has 0 failing, with the same rolling-ball count and seven corners fewer
+mitred. In `npm run hostile` (1 290 runs when it found these, 1 350 with the cases added since),
+runs with crossing triangles went from 24 to 0 and runs with triangles facing into the part
+from 28 to 0; sliver triangles went from 525 to 114 and zero-area ones from 7 to 0.
+
+### Fixed
+
+- Bevel: a flap of unrounded edge stood above a bevel along a slot. The two inner edges
+  of a slot, and the rims of the fillets in its root, are one chain that doubles back on
+  itself. The plane that ends one leg of it at the arm's tip acted in a region about 8 mm
+  wide around that leg, so it cut the other leg's cutter away from there on. A comb (a
+  row of 1.2 mm teeth, 1.2 mm apart, at a 0.54 mm width) lost the bevel along stretches of
+  every tooth the same way, because the region round a chain's first edges also followed
+  it round a corner and up the next tooth, and the corner's 45° mitre plane cut that tooth.
+  The region is now no wider than the room the chain leaves itself and stops following the
+  chain once it has turned 50° away from the end edge. Checked in the app on an E-shaped
+  block (arms 4 mm wide, 1.35 mm bevel, inside and outside edges): the back arm had a flat
+  4 mm block in its bevel band; now the band runs the length of every arm (volume −9.37 %
+  → −10.00 %).
+- Bevel: a pimple of the fillet stood at the root of a slot barely wider than two bevels (1.2 mm
+  slot, 0.54 mm bevels), a 0.1 mm pillar of unrounded top face that showed in the app. The
+  floor edge between the two corners' arcs would have been left shorter than a quarter of
+  what remained of it, so the second corner was mitred instead of given its rim arc. A tenth of
+  a radius is enough. Of 64 slots (gaps from 0.8 to 5 mm, teeth 1.2 and 3 mm, widths 0.3 to
+  1 mm) 24 had the pimple and a mitred corner; none has. The results have fewer triangles too.
+- A hollow part came back solid. A closed shell wound inward is the wall of a cavity, not
+  a part exported inside out, and repair turned it round: a 24 mm cube with a 20 mm void
+  imported as 13 824 + 8 000 mm³, and "All outside" selected the void's edges too (24
+  instead of 12). Shells are now nested before any is turned: a shell holding no other one
+  decides for those inside it. The kernel also united the shells of a result, and the union
+  of a solid with a cavity's wall is the solid alone, so every bevel of a hollow part lost
+  its void; the result is kept as it is when a cavity is in it. A hollowed 40 × 30 × 20 mm
+  block with a 30 × 20 × 10 mm void now reads 18 000 mm³ and bevels to 17 814.9 (it read
+  30 000, then 23 814.9).
+- A file whose corners that belong together differ by more than 1e-4 mm came back with no
+  volume. Every seam was a crack, the cracks left open shells and the repair dropped them
+  as debris (a 30 mm cube with corners 3e-4 mm apart: 10 triangles, 0 mm³, "watertight").
+  When a repair leaves the mesh open or drops three or more shells, the file is welded
+  again at 1e-3, 3e-3 and 1e-2 mm (never above 0.03 % of the part's diagonal) and the best
+  result is kept; the notes say so ("welded N vertices that were up to 0.001 mm apart").
+- A blind slit or pocket thinner than 0.05 mm made the file "not watertight" and its volume
+  wrong (a 0.02 mm slit 10 mm long in a 20 × 20 × 8 mm block read 13 mm³ too large): the
+  sliver collapse took its walls for tessellation slivers and merged them, which leaves a
+  non-manifold edge where the slit ends. When that leaves the mesh open the repair is made
+  again without the collapse, and the closed result is kept.
+- T-junctions: a face cut finer than the face beside it left one open edge, which the fan
+  that closes holes made a degenerate sliver of, so the part stayed "not watertight". The
+  triangle on the other side is now split at the vertex.
+- Holes were closed badly in three ways. A fan round the loop's centroid cut the corner off a
+  cube (−13 % volume for three triangles, and an invented vertex even in a plane). Where holes
+  touch, or one pinches, at a vertex, the bow-ties were split first: the vertex became two at
+  one place, one loop ran through both and the caps crossed each other over the gap (eight lost
+  triangles of a cylinder: 9 % too much volume and 5 crossing pairs, and the bevel of it crossed
+  itself 117 times, export blocked). And a cap was never checked against the surface round it.
+  Holes are now closed before the bow-ties are split, a walk along a hole's edge is cut into
+  simple loops wherever it passes a vertex twice, and each loop is closed with the best of
+  several caps that add no vertex (the triangulation that bends least away from the surface
+  round the hole, in the two senses of "least": every fold spread thin, and the folds few and
+  flat, which puts a crease where an edge was) and then a fan to the centroid: the first that
+  crosses nothing, the surface round it or itself. A hole whose every cap crosses is closed with
+  the one that crosses least and the notes say so. The eight lost triangles now come back as the
+  92 triangles they were (6 211.7 mm³, 0 crossings), and a patch of a sphere, torus or bracket
+  up to 4 % of its area comes back to within 0.07 mm on average (426 patches, 3 of them worse
+  than 1.5 mm: cylinders with 20 mm-long triangles, cut across the rim). Tried and dropped,
+  for no gain: a fan to a centre moved onto the curved surface from the neighbours' normals.
+- Two bodies that touch were refused as "not watertight". Along one edge (a box on another's
+  corner: four triangles on the edge), the bodies are now pulled apart into the shells they are
+  (two cubes: 5 333 mm³ and "not watertight", now 16 000, two shells, bevelled and exported);
+  a fin (a triangle standing on a closed part's edge) is dropped as debris. Over a whole face
+  (the same two triangles in each body, wound the other way) the pair is an internal wall and
+  cancels, which leaves the two as one solid; a file that writes every face twice is told from
+  that and keeps one of each.
+- Shells that overlap or touch (an assembly exported without a union, a block fitted into a
+  part, two boxes stacked) are merged into one solid on import and the notes say so;
+  bevelling the outline of the pile crossed itself wherever one shell lay inside another and
+  the export gate refused it. Shells that are apart, and cavities, are left alone.
+- An ASCII STL with `nan` or `inf` in one facet was refused whole ("not a multiple of 3
+  triangles"); the facet now costs one triangle, as in a binary file.
+- Sliver triangles (three corners all but in a line, a fraction of a micron tall, some zero-area
+  once written as single precision) are taken out of every result: the long edge of each is
+  flipped, where that leaves two sound triangles over the same four corners, and the short edge
+  of a needle is collapsed (the corner on the part's own surface stays; two of them merge
+  halfway when they are under 10 µm apart). The result is kept only if it is still a valid
+  solid of the same volume with no more crossings. A thin-walled box exported from the app has
+  0 slivers below 0.5 µm in its file (6 before). Results of more than 60 000 triangles are left
+  as they are (the cleanup cost four seconds of a live preview on a million); on the hook it
+  costs nothing measurable, on a 25 000-triangle result 0.1 to 0.2 s.
+
+### Added
+
+- `npm run hostile` (`tools/hostile.ts`): the survey that found the above. 51 shapes the
+  stress harness does not have and 65 damaged variants go through the app's own import path
+  and the kernel, and are scored for what an export gate cannot see: collateral damage far
+  from the selection, missing geometry, creases off the surface, sliver triangles, and the
+  removed volume falling when the width grows. `tools/e2e-survey.mjs` drives the app on any
+  STL the way a person does (drop, All outside / inside, type a width, wheel-zoom),
+  `tools/e2e-flow.mjs` plays a whole session (brush strokes, right-click erase, width,
+  segments, Original / Bevel, Ctrl+S and a check of the file written) and
+  `tools/render-stl.mjs` renders any STL(s) with three.js, no Blender needed.
+
 ## [0.9.1] — 2026-11-29
 
 A maintenance release from a full audit of the code: a desktop export that
@@ -617,5 +726,7 @@ First working release.
 - Pointer picking on million-triangle meshes is linear and slow.
 - Concave edges are rejected by design.
 
+[0.9.2]: https://github.com/Quad-Plex/bevel-studio/releases/tag/v0.9.2
+[0.9.1]: https://github.com/Quad-Plex/bevel-studio/releases/tag/v0.9.1
 [0.9.0]: https://github.com/Quad-Plex/bevel-studio/releases/tag/v0.9.0
 [0.1.0]: https://github.com/Quad-Plex/bevel-studio/releases/tag/v0.1.0

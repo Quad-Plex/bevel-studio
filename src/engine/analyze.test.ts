@@ -152,7 +152,9 @@ describe('synthetic cube', () => {
 
   it('closes a square hole and restores the cube volume', () => {
     const result = analyzeMesh(removeLastTriangles(makeCube(10), 2), 'cube-open-face');
-    expect(result.meta.triangles).toBe(14);
+    // the two triangles that were there, not a fan round an invented centre vertex
+    expect(result.meta.triangles).toBe(12);
+    expect(result.meta.vertices).toBe(8);
     expect(result.meta.watertight).toBe(true);
     expect(result.meta.boundaryEdges).toBe(0);
     expect(result.meta.volume).toBeCloseTo(1000, 6);
@@ -244,6 +246,38 @@ describe('synthetic repair cases', () => {
     const dropped = result.repairs.find((record) => record.code === 'shell');
     expect(dropped?.count).toBe(1);
     expect(result.warnings.some((warning) => warning.code === 'shellDropped')).toBe(true);
+  });
+
+  it('keeps the cavity of a hollow part instead of turning it into a second solid', () => {
+    // An enclosed void is a closed shell wound inward, so its signed volume is negative,
+    // like a part exported inside out. It used to be turned round with the rest: the
+    // hollowed 24 mm cube came back as 13 824 + 8 000 mm3, solid with a cube inside it.
+    const mesh = combineMeshes(makeCube(24), invertMesh(makeCube(20, [2, 2, 2])));
+    const result = analyzeMesh(mesh, 'hollow');
+    expect(result.meta.volume).toBeCloseTo(24 ** 3 - 20 ** 3, 6);
+    expect(result.meta.watertight).toBe(true);
+    expect(result.repairs.some((record) => record.code === 'flipped')).toBe(false);
+    expect(result.warnings.find((warning) => warning.code === 'cavities')?.severity).toBe('info');
+    expect(result.warnings.some((warning) => warning.code === 'shells')).toBe(false);
+  });
+
+  it('turns a hollow part that was exported inside out, cavity and all', () => {
+    // Everything wound the other way: the outer shell is the negative one and the cavity
+    // wall, wound outward from the void, is positive. Both are turned.
+    const mesh = invertMesh(combineMeshes(makeCube(24), invertMesh(makeCube(20, [2, 2, 2]))));
+    const result = analyzeMesh(mesh, 'hollow-inside-out');
+    expect(result.meta.volume).toBeCloseTo(24 ** 3 - 20 ** 3, 6);
+    expect(result.repairs.find((record) => record.code === 'flipped')?.count).toBe(24);
+    expect(result.warnings.some((warning) => warning.code === 'cavities')).toBe(true);
+  });
+
+  it('still turns an inside-out solid that sits beside a sound one, and a cavity inside the sound one stays', () => {
+    const hollow = combineMeshes(makeCube(24), invertMesh(makeCube(20, [2, 2, 2])));
+    const mesh = combineMeshes(hollow, invertMesh(makeCube(10, [40, 0, 0])));
+    const result = analyzeMesh(mesh, 'two-parts');
+    expect(result.meta.volume).toBeCloseTo(24 ** 3 - 20 ** 3 + 10 ** 3, 6);
+    expect(result.repairs.find((record) => record.code === 'flipped')?.count).toBe(12);
+    expect(result.meta.shells).toBe(3);
   });
 
   it('leaves a boundary loop above the 64-edge limit open and reports it', () => {

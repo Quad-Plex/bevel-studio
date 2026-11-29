@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 import { parseStl } from './io/stl';
-import { analyzeParsedStl } from './analyze';
-import { bevelMesh, initKernel, meshToStl, releaseMesh, type BevelKernelResult } from './bevel/kernel';
+import { analyzeMesh, analyzeParsedStl } from './analyze';
+import { bevelMesh, initKernel, meshToStl, mergeShells, releaseMesh, type BevelKernelResult } from './bevel/kernel';
 import { countSelfIntersections } from './bevel/selfIntersection';
 import { exportBlocker } from './exportGate';
 import { edgeTableToBuffers, type WorkerRequest, type WorkerResponse } from './protocol';
@@ -67,7 +67,31 @@ async function importMesh(request: Extract<WorkerRequest, { type: 'import' }>): 
   const parsed = parseStl(request.buffer);
   progress('Repairing mesh and building edges', 0.3);
 
-  const analyzed = analyzeParsedStl(parsed, request.name);
+  let analyzed = analyzeParsedStl(parsed, request.name);
+  // Several shells may share space (an assembly exported without a union): that is one
+  // solid, and a bevel of its outline needs it as one. Shells that are apart stay as they are.
+  if (analyzed.meta.watertight && analyzed.meta.shells > 1) {
+    // best effort: a kernel that cannot start leaves the shells as they are (the preview will say so)
+    const merged = await ensureKernel().then(
+      () => mergeShells(analyzed.mesh),
+      () => null,
+    );
+    if (merged) {
+      const again = analyzeMesh(merged.mesh, request.name);
+      analyzed = {
+        ...again,
+        repairs: [...analyzed.repairs, ...again.repairs],
+        warnings: [
+          {
+            code: 'shellsMerged',
+            severity: 'info',
+            message: `${merged.merged + 1} overlapping or touching shells were merged into one solid.`,
+          },
+          ...again.warnings,
+        ],
+      };
+    }
+  }
   // The open document is only replaced once the new one is ready, and its WASM
   // solids are released now: the garbage collector cannot see that heap fill up.
   releaseMesh(source);

@@ -2,10 +2,12 @@ import type { MeshData, RepairRecord } from '../types';
 import { dropDegenerate, weld } from '../io/stl';
 import { buildTopology, type MeshTopology } from '../topo/topology';
 import { UnionFind } from '../topo/unionFind';
+import { MAX_HOLE_EDGES, fillHoles } from './holes';
+import { separateSheets } from './sheets';
+import { containingShells } from './nesting';
 
 export const WELD_TOLERANCE = 1e-4;
-/** PLAN §4.2 R6: only close holes up to this many boundary edges. */
-export const MAX_HOLE_EDGES = 64;
+export { MAX_HOLE_EDGES };
 /** PLAN §4.2 R7: drop components below this fraction of total volume. */
 export const SMALL_SHELL_FRACTION = 0.001;
 /**
@@ -26,6 +28,8 @@ export interface RepairStats {
   splitVertices: number;
   holesFilled: number;
   holesUnresolved: number;
+  /** closed holes whose cap crosses the surface round it, whichever way it is made */
+  holesCrossing: number;
   droppedComponents: number;
   droppedVolume: number;
   windingConflicts: number;
@@ -33,6 +37,14 @@ export interface RepairStats {
   sliverVertices: number;
   /** triangles removed by the sliver collapse */
   sliverTriangles: number;
+  /** closed shells wound inward that sit inside another shell: enclosed cavities, kept as they are */
+  cavities: number;
+  /** vertices closer than this (mm) were merged */
+  weldTolerance: number;
+  /** T-junctions closed by splitting the triangle across the edge a vertex lies on */
+  tJunctions: number;
+  /** edges shared by the triangles of several bodies, made one edge per body */
+  separatedEdges: number;
 }
 
 export interface RepairResult {
@@ -44,10 +56,12 @@ export interface RepairResult {
 }
 
 /**
- * Automatic repair pipeline R1–R8 from PLAN §4.2.
+ * Automatic repair pipeline R1–R8 from PLAN §4.2, plus R5b (T-junctions), run again
+ * with a looser weld when the first result is open or fell to pieces (`repairMesh`).
  *
- * The pipeline never recentres, rescales or reorders triangles. Triangles are
- * only dropped when invalid (degenerate, duplicate, tiny disconnected shell);
+ * The pipeline never recentres or rescales. Triangles are
+ * only dropped when invalid (degenerate, duplicate, tiny disconnected shell); a
+ * T-junction splits one, and a triangle's id stays with its first piece;
  * vertices may be renumbered when welding or compacting unused ones.
  *
  * R8 is a validation/reporting step, not a mutation: the repaired mesh is
@@ -55,6 +69,83 @@ export interface RepairResult {
  * it is not watertight.
  */
 export function repairMesh(input: MeshData): RepairResult {
+  let best = repairOnce(input, WELD_TOLERANCE, true);
+  if (!suspect(best) || input.indices.length / 3 > WELD_RETRY_MAX_TRIANGLES) return best;
+  // Two things the first pass can get wrong, each tried in turn for as long as the
+  // result is still open or has lost shells, keeping the best of them:
+  //
+  // * The sliver collapse (R1b) takes the walls of a slit thinner than 0.05 mm for
+  //   tessellation slivers and merges them, which leaves a non-manifold edge where a
+  //   blind slit or pocket ends (a 0.02 mm slit 10 mm long in a block read 13 mm3 too
+  //   large and "not watertight"): the same file without it is a clean solid.
+  // * A file whose corners that belong together differ by more than 1e-4 mm (coordinates
+  //   rounded in different ways, noise from a scan or a resampling) leaves cracks along
+  //   every seam, and every crack is a hole the repair cannot close or a shell it drops
+  //   as debris: a cube with its corners 3e-4 mm apart came back with no volume at all.
+  //   Weld again, a little looser each time.
+  const diagonal = Math.hypot(...bboxSize(input));
+  // (Without the collapse only differs from with it when the collapse had something to do.)
+  const collapsed = best.stats.sliverTriangles > 0;
+  const tries: [number, boolean][] = collapsed ? [[WELD_TOLERANCE, false]] : [];
+  for (const tolerance of WELD_RETRIES) {
+    if (tolerance > WELD_RETRY_RELATIVE * diagonal) break;
+    tries.push([tolerance, true]);
+    if (collapsed) tries.push([tolerance, false]);
+  }
+  for (const [tolerance, collapse] of tries) {
+    const next = repairOnce(input, tolerance, collapse);
+    if (betterRepair(next, best)) best = next;
+    if (!suspect(best)) break;
+  }
+  return best;
+}
+
+/** A repair that left the mesh open, or threw several shells away as debris (a part with cracks in it falls to pieces). */
+function suspect(r: RepairResult): boolean {
+  return defectEdges(r.topology) > 0 || r.stats.droppedComponents >= 3;
+}
+
+function betterRepair(a: RepairResult, b: RepairResult): boolean {
+  const da = defectEdges(a.topology);
+  const db = defectEdges(b.topology);
+  if (da !== db) return da < db;
+  if (a.stats.droppedComponents !== b.stats.droppedComponents) return a.stats.droppedComponents < b.stats.droppedComponents;
+  return Math.abs(meshVolume(a.mesh)) > 1.001 * Math.abs(meshVolume(b.mesh));
+}
+
+/** Weld tolerances (mm) tried, in turn, when the first repair leaves the mesh open, and the most of the part's diagonal they may reach. */
+const WELD_RETRIES = [1e-3, 3e-3, 1e-2];
+const WELD_RETRY_RELATIVE = 3e-4;
+/** Above this many triangles a second repair would cost more than an open mesh is worth. */
+const WELD_RETRY_MAX_TRIANGLES = 400_000;
+
+/** Edges that are not shared by exactly two triangles. */
+function defectEdges(topology: MeshTopology): number {
+  let count = 0;
+  for (let e = 0; e < topology.edgeCount; e++) if (topology.edgeOffset[e + 1] - topology.edgeOffset[e] !== 2) count++;
+  return count;
+}
+
+function bboxSize(mesh: MeshData): [number, number, number] {
+  const lo = [Infinity, Infinity, Infinity];
+  const hi = [-Infinity, -Infinity, -Infinity];
+  const p = mesh.positions;
+  for (let i = 0; i < p.length; i += 3) {
+    for (let k = 0; k < 3; k++) {
+      if (p[i + k] < lo[k]) lo[k] = p[i + k];
+      if (p[i + k] > hi[k]) hi[k] = p[i + k];
+    }
+  }
+  return p.length === 0 ? [0, 0, 0] : [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+}
+
+function meshVolume(mesh: MeshData): number {
+  let v6 = 0;
+  for (let t = 0; t < mesh.indices.length; t += 3) v6 += signedTet6(mesh.positions, mesh.indices[t], mesh.indices[t + 1], mesh.indices[t + 2]);
+  return v6 / 6;
+}
+
+function repairOnce(input: MeshData, weldTolerance: number, collapseThinSlivers: boolean): RepairResult {
   const stats: RepairStats = {
     weldedVertices: 0,
     degenerateTriangles: 0,
@@ -63,27 +154,36 @@ export function repairMesh(input: MeshData): RepairResult {
     splitVertices: 0,
     holesFilled: 0,
     holesUnresolved: 0,
+    holesCrossing: 0,
     droppedComponents: 0,
     droppedVolume: 0,
     windingConflicts: 0,
     sliverVertices: 0,
     sliverTriangles: 0,
+    cavities: 0,
+    weldTolerance: WELD_TOLERANCE,
+    tJunctions: 0,
+    separatedEdges: 0,
   };
 
   // R1 — weld at 1e-4 mm. parseStl already does this, so on its output this is
-  // a no-op; it still protects analyzeMesh when called with a raw MeshData.
+  // a no-op; it still protects analyzeMesh when called with a raw MeshData. (A
+  // looser tolerance is only used by a retry, see `repairMesh`.)
   const inputVertices = input.positions.length / 3;
-  let mesh = weld(input.positions, input.indices, WELD_TOLERANCE);
+  let mesh = weld(input.positions, input.indices, weldTolerance);
   stats.weldedVertices = inputVertices - mesh.positions.length / 3;
+  stats.weldTolerance = weldTolerance;
 
   // R1b — collapse tessellation slivers. The reference hook has a 35 mm wall
   // only 0.02 mm wide; the two sides are separate candidate edges with tiny
   // maxWidth, so the bevel used to vanish there. Merge the short edges of
   // sub-0.05 mm-altitude triangles and drop the resulting degenerates.
-  const slivers = collapseSlivers(mesh);
-  mesh = slivers.mesh;
-  stats.sliverVertices = slivers.mergedVertices;
-  stats.sliverTriangles = slivers.removedTriangles;
+  if (collapseThinSlivers) {
+    const slivers = collapseSlivers(mesh);
+    mesh = slivers.mesh;
+    stats.sliverVertices = slivers.mergedVertices;
+    stats.sliverTriangles = slivers.removedTriangles;
+  }
 
   // R2 — degenerate triangles: repeated indices, non-finite coordinates, or
   // area below tolerance².
@@ -102,8 +202,16 @@ export function repairMesh(input: MeshData): RepairResult {
 
   let topology = buildTopology(mesh);
 
-  // R4 — consistent winding by BFS across shared edges, then flip any closed
-  // shell whose signed volume is negative.
+  // R3b — bodies that share an edge are one surface each, not one with a four-sided edge.
+  const sheets = separateSheets(mesh, topology);
+  if (sheets.separated > 0) {
+    mesh = sheets.mesh;
+    stats.separatedEdges = sheets.separated;
+    topology = buildTopology(mesh);
+  }
+
+  // R4 — consistent winding by BFS across shared edges, turning the fewest
+  // triangles in each shell. Which way round a closed shell belongs is R7's call.
   const orientation = orientConsistently(mesh, topology);
   stats.flippedTriangles += orientation.flipped;
   stats.windingConflicts = orientation.conflicts;
@@ -114,7 +222,32 @@ export function repairMesh(input: MeshData): RepairResult {
   // would also have numbered the flipped triangles' edges differently from the kernel.
   if (orientation.flipped > 0) topology = buildTopology(mesh);
 
-  // R5 — split bow-tie vertices: one vertex per face fan.
+  // R5b — T-junctions: a vertex that lies on an edge of a triangle next to it without
+  // being one of its corners (a face cut finer than its neighbour). The edge is open on
+  // one side and the hole a fan would close is a degenerate sliver; splitting the
+  // triangle at the vertex joins the two sides exactly as they were meant to be.
+  const tee = closeTJunctions(mesh, topology);
+  if (tee.split > 0) {
+    mesh = tee.mesh;
+    stats.tJunctions = tee.split;
+    topology = buildTopology(mesh);
+  }
+
+  // R6 — close boundary loops up to 64 edges, with triangles that follow the surface round
+  // them. This comes before the bow-ties are split: where two holes touch at a vertex, or
+  // one pinches there, the vertex is the same one on both sides, and a loop that is cut
+  // at it is two simple loops. Split first, it became two vertices at one place, a loop
+  // that ran through both and caps that crossed each other over the gap.
+  const holes = fillHoles(mesh, topology, WELD_TOLERANCE * WELD_TOLERANCE);
+  stats.holesFilled = holes.filled;
+  stats.holesUnresolved = holes.unresolved;
+  stats.holesCrossing = holes.crossing;
+  if (holes.filled > 0) {
+    mesh = holes.mesh;
+    topology = buildTopology(mesh);
+  }
+
+  // R5 — split the bow-tie vertices that are left: one vertex per face fan.
   const split = splitNonManifoldVertices(mesh, topology);
   if (split.vertices > 0) {
     mesh = split.mesh;
@@ -122,24 +255,16 @@ export function repairMesh(input: MeshData): RepairResult {
     topology = buildTopology(mesh);
   }
 
-  // R6 — close boundary loops up to 64 edges with a fan.
-  const holes = fillHoles(mesh, topology);
-  stats.holesFilled = holes.filled;
-  stats.holesUnresolved = holes.unresolved;
-  if (holes.filled > 0) {
-    mesh = holes.mesh;
-    topology = buildTopology(mesh);
-  }
-
   // R7 — final volume orientation and removal of tiny disconnected debris.
-  const components = finalizeComponents(mesh, topology);
+  const components = finalizeComponents(mesh, topology, orientation.turned);
   stats.flippedTriangles += components.flipped;
+  stats.cavities = components.cavities;
   if (components.dropped > 0) {
     mesh = components.mesh;
     stats.droppedComponents = components.dropped;
     stats.droppedVolume = components.droppedVolume;
     topology = buildTopology(mesh);
-  } else if (components.flipped > 0) {
+  } else if (components.turnedNow > 0) {
     topology = buildTopology(mesh); // inside-out shells were turned in place, as in R4
   }
 
@@ -176,7 +301,10 @@ function buildRepairRecords(stats: RepairStats): RepairRecord[] {
     records.push({
       code: 'weld',
       count: stats.weldedVertices,
-      detail: `welded ${stats.weldedVertices} duplicate vertices`,
+      detail:
+        stats.weldTolerance > WELD_TOLERANCE
+          ? `welded ${stats.weldedVertices} vertices that were up to ${stats.weldTolerance} mm apart`
+          : `welded ${stats.weldedVertices} duplicate vertices`,
     });
   }
   if (stats.sliverTriangles > 0) {
@@ -207,18 +335,25 @@ function buildRepairRecords(stats: RepairStats): RepairRecord[] {
       detail: `fixed ${stats.flippedTriangles} flipped triangles`,
     });
   }
-  if (stats.splitVertices > 0) {
+  if (stats.splitVertices > 0 || stats.separatedEdges > 0) {
+    const parts: string[] = [];
+    if (stats.separatedEdges > 0) parts.push(`pulled the bodies apart along ${stats.separatedEdges} edge${stats.separatedEdges === 1 ? '' : 's'} they shared`);
+    if (stats.splitVertices > 0) parts.push(`split ${stats.splitVertices} non-manifold vertices`);
     records.push({
       code: 'nonManifold',
-      count: stats.splitVertices,
-      detail: `split ${stats.splitVertices} non-manifold vertices`,
+      count: stats.splitVertices + stats.separatedEdges,
+      detail: parts.join(' and '),
     });
   }
-  if (stats.holesFilled > 0) {
+  if (stats.holesFilled > 0 || stats.tJunctions > 0) {
+    // one record for both: the notes fold records of one code into one line
+    const parts: string[] = [];
+    if (stats.holesFilled > 0) parts.push(`${stats.holesFilled} ${stats.holesFilled === 1 ? 'hole' : 'holes'}`);
+    if (stats.tJunctions > 0) parts.push(`${stats.tJunctions} T-junction${stats.tJunctions === 1 ? '' : 's'} (a vertex on the edge of a neighbouring face)`);
     records.push({
       code: 'hole',
-      count: stats.holesFilled,
-      detail: `closed ${stats.holesFilled} holes`,
+      count: stats.holesFilled + stats.tJunctions,
+      detail: `closed ${parts.join(' and ')}`,
     });
   }
   if (stats.droppedComponents > 0) {
@@ -497,39 +632,58 @@ function hasCapSliver(mesh: MeshData): boolean {
 // ---------------------------------------------------------------------------
 
 export function removeDuplicateFaces(mesh: MeshData): { mesh: MeshData; removed: number } {
+  const first = dedupe(mesh, true);
+  // A file in which almost every face comes twice, once each way round, is a surface
+  // written double-sided, not a pile of solids with internal walls: keep one of each.
+  if (first.cancelled * 2 >= 0.9 * (mesh.indices.length / 3)) return dedupeResult(mesh, dedupe(mesh, false).keep);
+  return dedupeResult(mesh, first.keep);
+}
+
+/**
+ * The first occurrence of a face wins and the order is kept; with `cancel`, a face that
+ * comes again the other way round cancels the one kept: two solids that touch share a face
+ * there, once wound each way, and that internal wall is no surface of either (without it
+ * the two are one solid, and one copy kept left a non-manifold edge all round it).
+ */
+function dedupe(mesh: MeshData, cancel: boolean): { keep: Uint8Array; cancelled: number } {
   const { indices } = mesh;
   const triangles = indices.length / 3;
 
   // Open-addressing table of the triangles kept so far, keyed on their sorted vertex
   // triple (a string per triangle, and a set of a million of them, cost seconds on a
-  // large part). The first occurrence of a face wins and the order is kept.
+  // large part).
   let size = 16;
   while (size < triangles * 2) size <<= 1;
   const mask = size - 1;
   const table = new Int32Array(size); // kept triangle id + 1
   const sorted = new Uint32Array(triangles * 3); // each kept triangle's sorted triple
+  const turn = new Uint8Array(triangles); // 1 when the corners were in odd order
   const keep = new Uint8Array(triangles);
-  let kept = 0;
+  let cancelled = 0;
 
   for (let t = 0; t < triangles; t++) {
     let a = indices[t * 3];
     let b = indices[t * 3 + 1];
     let c = indices[t * 3 + 2];
+    let odd = 0;
     // sort three ids without allocating an array per triangle
     if (a > b) {
       const x = a;
       a = b;
       b = x;
+      odd ^= 1;
     }
     if (b > c) {
       const x = b;
       b = c;
       c = x;
+      odd ^= 1;
     }
     if (a > b) {
       const x = a;
       a = b;
       b = x;
+      odd ^= 1;
     }
     let h = Math.imul(a, 0x9e3779b1) ^ Math.imul(b, 0x85ebca6b) ^ Math.imul(c, 0xc2b2ae35);
     h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d);
@@ -540,7 +694,15 @@ export function removeDuplicateFaces(mesh: MeshData): { mesh: MeshData; removed:
       if (entry === 0) break;
       const o = (entry - 1) * 3;
       if (sorted[o] === a && sorted[o + 1] === b && sorted[o + 2] === c) {
-        duplicate = true;
+        if (keep[entry - 1]) {
+          duplicate = true;
+          if (cancel && turn[entry - 1] !== odd) {
+            keep[entry - 1] = 0;
+            cancelled++;
+          }
+          break;
+        }
+        // the slot of a face that was cancelled: this one takes it over
         break;
       }
       slot = (slot + 1) & mask;
@@ -550,10 +712,17 @@ export function removeDuplicateFaces(mesh: MeshData): { mesh: MeshData; removed:
     sorted[t * 3] = a;
     sorted[t * 3 + 1] = b;
     sorted[t * 3 + 2] = c;
+    turn[t] = odd;
     keep[t] = 1;
-    kept++;
   }
+  return { keep, cancelled };
+}
 
+function dedupeResult(mesh: MeshData, keep: Uint8Array): { mesh: MeshData; removed: number } {
+  const { indices } = mesh;
+  const triangles = indices.length / 3;
+  let kept = 0;
+  for (let t = 0; t < triangles; t++) kept += keep[t];
   const removed = triangles - kept;
   if (removed === 0) return { mesh, removed: 0 };
   const out = new Uint32Array(kept * 3);
@@ -574,10 +743,11 @@ export function removeDuplicateFaces(mesh: MeshData): { mesh: MeshData; removed:
 function orientConsistently(
   mesh: MeshData,
   topology: MeshTopology,
-): { flipped: number; conflicts: number } {
-  const { indices, positions } = mesh;
+): { flipped: number; conflicts: number; turned: Uint8Array } {
+  const { indices } = mesh;
   const triCount = topology.triCount;
-  if (triCount === 0) return { flipped: 0, conflicts: 0 };
+  const turned = new Uint8Array(triCount);
+  if (triCount === 0) return { flipped: 0, conflicts: 0, turned };
 
   const parity = new Uint8Array(triCount);
   parity.fill(255);
@@ -595,7 +765,6 @@ function orientConsistently(
     let tail = 1;
     shellTris.length = 0;
     shellTris.push(seed);
-    let closed = true;
 
     while (head < tail) {
       const t = queue[head++];
@@ -603,14 +772,10 @@ function orientConsistently(
       for (let k = 0; k < 3; k++) {
         const he = base + k;
         const e = topology.halfEdgeEdge[he];
-        if (e === 0xffffffff) {
-          closed = false;
-          continue;
-        }
+        if (e === 0xffffffff) continue;
         const start = topology.edgeOffset[e];
         const end = topology.edgeOffset[e + 1];
         const incidence = end - start;
-        if (incidence !== 2) closed = false;
 
         const dirT = indices[he] < indices[base + ((k + 1) % 3)] ? 1 : 0;
         for (let i = start; i < end; i++) {
@@ -629,38 +794,28 @@ function orientConsistently(
       }
     }
 
-    let volume6 = 0;
+    // The shell is made consistent with as few turned triangles as it takes: the seed
+    // may be the odd one out, and then the other way round is the cheaper one. Whether
+    // a closed shell is inside out is decided in R7, once every shell is known: a
+    // negative volume is also what the wall of a cavity inside a solid looks like.
+    let odd = 0;
+    for (let s = 0; s < shellTris.length; s++) odd += parity[shellTris[s]];
+    const invert = 2 * odd > shellTris.length ? 1 : 0;
     for (let s = 0; s < shellTris.length; s++) {
       const t = shellTris[s];
-      const base = t * 3;
-      let b = indices[base + 1];
-      let c = indices[base + 2];
-      if (parity[t]) {
-        const tmp = b;
-        b = c;
-        c = tmp;
-      }
-      volume6 += signedTet6(positions, indices[base], b, c);
-    }
-
-    if (closed && volume6 < 0) {
-      for (let s = 0; s < shellTris.length; s++) parity[shellTris[s]] ^= 1;
-    }
-
-    for (let s = 0; s < shellTris.length; s++) {
-      const t = shellTris[s];
-      if (!parity[t]) continue;
+      if (!(parity[t] ^ invert)) continue;
       const base = t * 3;
       const tmp = indices[base + 1];
       indices[base + 1] = indices[base + 2];
       indices[base + 2] = tmp;
+      turned[t] = 1;
       flipped++;
     }
   }
 
   let conflicts = 0;
   for (let e = 0; e < conflictEdge.length; e++) if (conflictEdge[e]) conflicts++;
-  return { flipped, conflicts };
+  return { flipped, conflicts, turned };
 }
 
 // ---------------------------------------------------------------------------
@@ -756,169 +911,107 @@ function splitNonManifoldVertices(
 }
 
 // ---------------------------------------------------------------------------
-// R6 — hole closing
+// R5b — T-junctions
 // ---------------------------------------------------------------------------
 
-function fillHoles(
-  mesh: MeshData,
-  topology: MeshTopology,
-): { mesh: MeshData; filled: number; unresolved: number; addedTriangles: number } {
-  const boundary: number[] = [];
-  for (let e = 0; e < topology.edgeCount; e++) {
-    if (topology.edgeOffset[e + 1] - topology.edgeOffset[e] === 1) boundary.push(e);
+/**
+ * Close the open edges that a neighbouring face was cut finer along: a vertex of a
+ * boundary edge's other side that lies on this edge (within a few µm) splits the triangle
+ * the edge belongs to at that vertex. Up to three passes, since a triangle with two such
+ * edges is split one edge at a time.
+ */
+function closeTJunctions(mesh: MeshData, topology: MeshTopology): { mesh: MeshData; split: number } {
+  let split = 0;
+  let current = mesh;
+  let topo = topology;
+  for (let pass = 0; pass < 3; pass++) {
+    const pass1 = splitAtVertices(current, topo);
+    if (pass1.split === 0) break;
+    split += pass1.split;
+    current = pass1.mesh;
+    topo = buildTopology(current);
   }
-  if (boundary.length === 0) {
-    return { mesh, filled: 0, unresolved: 0, addedTriangles: 0 };
-  }
-
-  const adjacency = new Map<number, number[]>();
-  const addAdjacent = (vertex: number, edge: number) => {
-    const list = adjacency.get(vertex);
-    if (list) list.push(edge);
-    else adjacency.set(vertex, [edge]);
-  };
-  for (const e of boundary) {
-    addAdjacent(topology.edgeV[e * 2], e);
-    addAdjacent(topology.edgeV[e * 2 + 1], e);
-  }
-
-  const visited = new Uint8Array(topology.edgeCount);
-  const newTriangles: number[] = [];
-  const newPositions: number[] = [];
-  let filled = 0;
-  let unresolved = 0;
-
-  for (const firstEdge of boundary) {
-    if (visited[firstEdge]) continue;
-    visited[firstEdge] = 1;
-
-    const start = topology.edgeV[firstEdge * 2];
-    let current = topology.edgeV[firstEdge * 2 + 1];
-    let currentEdge = firstEdge;
-    const loop: number[] = [start, current];
-
-    let guard = 0;
-    while (current !== start && guard++ <= boundary.length + 1) {
-      const nextEdge = findNextBoundary(adjacency, current, currentEdge, visited);
-      if (nextEdge < 0) break;
-      visited[nextEdge] = 1;
-      const other =
-        topology.edgeV[nextEdge * 2] === current
-          ? topology.edgeV[nextEdge * 2 + 1]
-          : topology.edgeV[nextEdge * 2];
-      if (other === start) {
-        current = start;
-        break;
-      }
-      loop.push(other);
-      current = other;
-      currentEdge = nextEdge;
-    }
-
-    if (current !== start || loop.length < 3) {
-      unresolved++;
-      continue;
-    }
-    if (loop.length > MAX_HOLE_EDGES) {
-      unresolved++;
-      continue;
-    }
-
-    // The cap must traverse each boundary edge opposite to the existing
-    // triangle, otherwise the new face would face into the solid.
-    const corner = topology.edgeCorner[topology.edgeOffset[firstEdge]];
-    const k = corner % 3;
-    const nextCorner = corner - k + ((k + 1) % 3);
-    const directedA = mesh.indices[corner];
-    const directedB = mesh.indices[nextCorner];
-    let cap = loop;
-    if (directedA === loop[0] && directedB === loop[1]) cap = loop.slice().reverse();
-
-    const capTriangles: number[] = [];
-    let centerId = -1;
-    let centerX = 0;
-    let centerY = 0;
-    let centerZ = 0;
-
-    if (cap.length === 3) {
-      capTriangles.push(cap[0], cap[1], cap[2]);
-    } else {
-      for (const vertex of cap) {
-        centerX += mesh.positions[vertex * 3];
-        centerY += mesh.positions[vertex * 3 + 1];
-        centerZ += mesh.positions[vertex * 3 + 2];
-      }
-      const inv = 1 / cap.length;
-      centerX *= inv;
-      centerY *= inv;
-      centerZ *= inv;
-      centerId = topology.vertexCount + newPositions.length / 3;
-      for (let i = 0; i < cap.length; i++) {
-        capTriangles.push(cap[i], cap[(i + 1) % cap.length], centerId);
-      }
-    }
-
-    // Never trade a hole for a degenerate cap: leave it open and let R8 report
-    // the exact reason instead.
-    let valid = true;
-    const areaEps = WELD_TOLERANCE * WELD_TOLERANCE;
-    for (let i = 0; i < capTriangles.length; i += 3) {
-      const area = triangleArea(
-        mesh.positions,
-        capTriangles[i],
-        capTriangles[i + 1],
-        capTriangles[i + 2],
-        centerId,
-        centerX,
-        centerY,
-        centerZ,
-      );
-      if (!(area >= areaEps)) {
-        valid = false;
-        break;
-      }
-    }
-    if (!valid) {
-      unresolved++;
-      continue;
-    }
-
-    if (centerId >= 0) newPositions.push(centerX, centerY, centerZ);
-    for (let i = 0; i < capTriangles.length; i++) newTriangles.push(capTriangles[i]);
-    filled++;
-  }
-
-  if (filled === 0) {
-    return { mesh, filled: 0, unresolved, addedTriangles: 0 };
-  }
-
-  const positions = new Float32Array(mesh.positions.length + newPositions.length);
-  positions.set(mesh.positions);
-  positions.set(newPositions, mesh.positions.length);
-  const indices = new Uint32Array(mesh.indices.length + newTriangles.length);
-  indices.set(mesh.indices);
-  indices.set(newTriangles, mesh.indices.length);
-
-  return {
-    mesh: { positions, indices },
-    filled,
-    unresolved,
-    addedTriangles: newTriangles.length / 3,
-  };
+  return { mesh: current, split };
 }
 
-function findNextBoundary(
-  adjacency: Map<number, number[]>,
-  vertex: number,
-  currentEdge: number,
-  visited: Uint8Array,
-): number {
-  const list = adjacency.get(vertex);
-  if (!list) return -1;
-  for (const edge of list) {
-    if (edge !== currentEdge && !visited[edge]) return edge;
+function splitAtVertices(mesh: MeshData, topology: MeshTopology): { mesh: MeshData; split: number } {
+  const { positions, indices } = mesh;
+  const boundary: number[] = [];
+  const onBoundary = new Set<number>();
+  for (let e = 0; e < topology.edgeCount; e++) {
+    if (topology.edgeOffset[e + 1] - topology.edgeOffset[e] !== 1) continue;
+    boundary.push(e);
+    onBoundary.add(topology.edgeV[e * 2]);
+    onBoundary.add(topology.edgeV[e * 2 + 1]);
   }
-  return -1;
+  if (boundary.length < 3) return { mesh, split: 0 };
+
+  const diagonal = Math.hypot(...bboxSize(mesh));
+  const tolerance = Math.max(5e-4, 2e-6 * diagonal);
+  // boundary vertices by x, so an edge looks only at the ones beside its own extent
+  const candidates = [...onBoundary].sort((a, b) => positions[a * 3] - positions[b * 3]);
+  const xs = candidates.map((v) => positions[v * 3]);
+  const firstAtLeast = (x: number): number => {
+    let lo = 0;
+    let hi = xs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (xs[mid] < x) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+
+  const touched = new Set<number>();
+  const out = Array.from(indices);
+  let split = 0;
+  for (const e of boundary) {
+    const slot = topology.edgeOffset[e];
+    const tri = topology.edgeTris[slot];
+    if (touched.has(tri)) continue;
+    const corner = topology.edgeCorner[slot];
+    const k = corner % 3;
+    const base = tri * 3;
+    const a = indices[corner];
+    const b = indices[base + ((k + 1) % 3)];
+    const c = indices[base + ((k + 2) % 3)];
+    const ax = positions[a * 3];
+    const ay = positions[a * 3 + 1];
+    const az = positions[a * 3 + 2];
+    const dx = positions[b * 3] - ax;
+    const dy = positions[b * 3 + 1] - ay;
+    const dz = positions[b * 3 + 2] - az;
+    const length2 = dx * dx + dy * dy + dz * dz;
+    if (!(length2 > 4 * tolerance * tolerance)) continue;
+    const length = Math.sqrt(length2);
+    const found: { v: number; t: number }[] = [];
+    const xLo = Math.min(ax, positions[b * 3]) - tolerance;
+    const xHi = Math.max(ax, positions[b * 3]) + tolerance;
+    for (let i = firstAtLeast(xLo); i < candidates.length && xs[i] <= xHi; i++) {
+      const v = candidates[i];
+      if (v === a || v === b) continue;
+      const px = positions[v * 3] - ax;
+      const py = positions[v * 3 + 1] - ay;
+      const pz = positions[v * 3 + 2] - az;
+      const t = (px * dx + py * dy + pz * dz) / length2;
+      if (t * length <= tolerance || (1 - t) * length <= tolerance) continue;
+      const qx = px - dx * t;
+      const qy = py - dy * t;
+      const qz = pz - dz * t;
+      if (qx * qx + qy * qy + qz * qz <= tolerance * tolerance) found.push({ v, t });
+    }
+    if (found.length === 0) continue;
+    found.sort((p, q) => p.t - q.t);
+    touched.add(tri);
+    // the triangle (a, b, c) becomes the fan (a, p1, c), (p1, p2, c), ..., (pm, b, c), same winding
+    const chain = [a, ...found.map((f) => f.v), b];
+    out[base + ((k + 1) % 3)] = chain[1];
+    // keep the corner order of the original: slot k = a, k + 1 = chain[1], k + 2 = c
+    for (let i = 1; i < chain.length - 1; i++) out.push(chain[i], chain[i + 1], c);
+    split++;
+  }
+  if (split === 0) return { mesh, split: 0 };
+  return { mesh: { positions, indices: Uint32Array.from(out) }, split };
 }
 
 // ---------------------------------------------------------------------------
@@ -928,9 +1021,11 @@ function findNextBoundary(
 function finalizeComponents(
   mesh: MeshData,
   topology: MeshTopology,
-): { mesh: MeshData; dropped: number; droppedVolume: number; flipped: number } {
+  /** triangles R4 has turned already (by id), so a triangle turned back is not counted twice */
+  turnedBefore: Uint8Array,
+): { mesh: MeshData; dropped: number; droppedVolume: number; flipped: number; turnedNow: number; cavities: number } {
   const triCount = topology.triCount;
-  if (triCount === 0) return { mesh, dropped: 0, droppedVolume: 0, flipped: 0 };
+  if (triCount === 0) return { mesh, dropped: 0, droppedVolume: 0, flipped: 0, turnedNow: 0, cavities: 0 };
 
   const shells = new UnionFind(triCount);
   for (let e = 0; e < topology.edgeCount; e++) {
@@ -1013,20 +1108,55 @@ function finalizeComponents(
 
   // Flip closed, kept shells that are still inside-out. Open shells have no
   // meaningful signed volume, so they are left for R8 to report.
-  let flipped = 0;
+  //
+  // A closed shell wound inward is not always inside out: the wall of a cavity inside a
+  // solid is wound that way, and turning it round fills the cavity in (a hollowed part
+  // came back solid, with a second solid inside it). Shells are therefore nested first.
+  // A shell that holds no other one decides for the shells inside it: when it is wound
+  // inward, the part was exported inside out and it and everything it holds is turned;
+  // when it is wound outward, the inward-wound shells inside it are cavities and stay.
+  const kept: number[] = [];
+  let anyInward = false;
   for (let c = 0; c < compCount; c++) {
-    if (drop[c] || !compClosed[c] || compVolume[c] >= 0) continue;
+    if (drop[c] || !compClosed[c]) continue;
+    kept.push(c);
+    if (compVolume[c] < 0) anyInward = true;
+  }
+  const turn = new Uint8Array(compCount);
+  let cavities = 0;
+  if (anyInward) {
+    const parent = containingShells(mesh, { offset: compOffset, triangles: compTris }, kept, compVolume);
+    if (parent === null) {
+      // too many shells to nest: every inward one is taken to be inside out, as before
+      for (const c of kept) if (compVolume[c] < 0) turn[c] = 1;
+    } else {
+      for (const c of kept) {
+        let root = c;
+        for (let guard = 0; parent[root] >= 0 && guard <= compCount; guard++) root = parent[root];
+        turn[c] = compVolume[root] < 0 ? 1 : 0;
+        // wound inward once the shells are set right, and held by another: a cavity
+        if (parent[c] >= 0 && (turn[c] ? compVolume[c] > 0 : compVolume[c] < 0)) cavities++;
+      }
+    }
+  }
+  // what this adds to the triangles turned so far: one that was turned already is now back as it was
+  let flipped = 0;
+  let turnedNow = 0;
+  for (let c = 0; c < compCount; c++) {
+    if (!turn[c]) continue;
     for (let i = compOffset[c]; i < compOffset[c + 1]; i++) {
-      const base = compTris[i] * 3;
+      const t = compTris[i];
+      const base = t * 3;
       const tmp = mesh.indices[base + 1];
       mesh.indices[base + 1] = mesh.indices[base + 2];
       mesh.indices[base + 2] = tmp;
+      flipped += t < turnedBefore.length && turnedBefore[t] ? -1 : 1;
+      turnedNow++;
     }
-    flipped += compFaces[c];
   }
 
   if (dropped === 0) {
-    return { mesh, dropped: 0, droppedVolume: 0, flipped };
+    return { mesh, dropped: 0, droppedVolume: 0, flipped, turnedNow, cavities };
   }
 
   let droppedFaces = 0;
@@ -1043,7 +1173,7 @@ function finalizeComponents(
   }
 
   const compacted = compactVertices({ positions: mesh.positions, indices });
-  return { mesh: compacted.mesh, dropped, droppedVolume, flipped };
+  return { mesh: compacted.mesh, dropped, droppedVolume, flipped, turnedNow, cavities };
 }
 
 // ---------------------------------------------------------------------------
@@ -1092,40 +1222,4 @@ function signedTet6(positions: Float32Array, a: number, b: number, c: number): n
   const cy = positions[c * 3 + 1];
   const cz = positions[c * 3 + 2];
   return ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
-}
-
-/**
- * Area of a triangle, with an optional not-yet-appended vertex (the centroid
- * of a hole fan) supplied explicitly.
- */
-function triangleArea(
-  positions: Float32Array,
-  a: number,
-  b: number,
-  c: number,
-  extraId: number,
-  extraX: number,
-  extraY: number,
-  extraZ: number,
-): number {
-  const ax = a === extraId ? extraX : positions[a * 3];
-  const ay = a === extraId ? extraY : positions[a * 3 + 1];
-  const az = a === extraId ? extraZ : positions[a * 3 + 2];
-  const bx = b === extraId ? extraX : positions[b * 3];
-  const by = b === extraId ? extraY : positions[b * 3 + 1];
-  const bz = b === extraId ? extraZ : positions[b * 3 + 2];
-  const cx = c === extraId ? extraX : positions[c * 3];
-  const cy = c === extraId ? extraY : positions[c * 3 + 1];
-  const cz = c === extraId ? extraZ : positions[c * 3 + 2];
-
-  const ux = bx - ax;
-  const uy = by - ay;
-  const uz = bz - az;
-  const vx = cx - ax;
-  const vy = cy - ay;
-  const vz = cz - az;
-  const nx = uy * vz - uz * vy;
-  const ny = uz * vx - ux * vz;
-  const nz = ux * vy - uy * vx;
-  return Math.hypot(nx, ny, nz) * 0.5;
 }

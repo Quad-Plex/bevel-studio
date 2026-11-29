@@ -97,6 +97,8 @@ const RING_OVERLAP = 0.002;
 const JOINT_OVERLAP = 0.01;
 /** ...but at least this many mm: the weld merges what is closer than 1e-3. */
 const JOINT_MIN = 0.006;
+/** What a rim edge keeps between the arcs of two fillets, at the least, in radii (see `rimAroundFill`). */
+const RIM_LEFT = 0.1;
 /** The profile of a sweep eases back to circular over this many radii next to a corner blend. */
 const EASE_RADII = 1;
 /** A mitred joint may shift a section along the edge by this fraction of the shorter edge. */
@@ -749,7 +751,10 @@ function planOnce(
       }
       const far = rim.vertex === topo.v[rim.edge * 2] ? s.b : s.a;
       const near = rim.vertex === topo.v[rim.edge * 2] ? s.a : s.b;
-      if (len(sub(far, point)) < 0.25 * len(sub(far, near))) return null;
+      // A rim edge may be left this short between two arcs (a slot barely wider than two bevels
+      // leaves its floor edge a tenth of a radius): at a quarter of what the edge had left the
+      // second corner was mitred instead, and the fillet's top, uncut there, stood as a pimple.
+      if (len(sub(far, point)) < Math.min(0.25 * len(sub(far, near)), RIM_LEFT * r)) return null;
       if (dot(sub(point, near), rim.dir) < -1e-6) return null;
     }
 

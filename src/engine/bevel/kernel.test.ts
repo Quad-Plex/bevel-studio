@@ -1925,6 +1925,153 @@ describe('bevel kernel', () => {
     expect(Math.abs(ball.volumeAfter - chain.volumeAfter)).toBeLessThan(0.002 * ball.volumeBefore);
   });
 
+  it('bevels both inner edges of a narrow slot over their whole length (U channel, arms of different length, width 1.35)', () => {
+    // The two inner top edges of a slot and the rims of the fillets in its root are one
+    // chain that doubles back on itself. The plane that ends the short arm's leg at its
+    // tip acted in a region 8 mm wide around that leg, so it also cut the long arm's
+    // cutter away from there on: a flap of the unbeveled edge, 3 mm long, stood above
+    // the rounded arm. (With arms of equal length the two end planes coincide.)
+    const lowered = (m: MeshData): MeshData => {
+      const positions = Float32Array.from(m.positions);
+      for (let i = 2; i < positions.length; i += 3) positions[i] -= 2;
+      return { positions, indices: m.indices };
+    };
+    const block = extrudeProfile([[0, 0], [14, 0], [14, 12], [0, 12]], 10);
+    const slot = lowered(extrudeProfile([[4, 4], [10, 4], [10, 14], [4, 14]], 14));
+    const trimmed = lowered(extrudeProfile([[10, 9], [14.5, 9], [14.5, 12.5], [10, 12.5]], 14));
+    const part = subtractMeshes(subtractMeshes(block, slot), trimmed);
+    const table = buildTestEdgeTable(part);
+    const sharp: number[] = [];
+    for (let e = 0; e < table.count; e++) if ((table.convex[e] === 0 || table.convex[e] === 1) && table.dihedral[e] >= 20) sharp.push(e);
+    const width = 1.35;
+    const result = bevelMesh(part, Uint32Array.from(sharp), { ...PARAMS, width, clampOverlap: true });
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    // The sharp top edge must be gone: no vertex of the result lies on it. At the long
+    // arm (x = 4) beyond the short arm's tip plane and beside it, and at the short arm
+    // (x = 10) up to the plane.
+    const leftOnEdge = (wall: number, y0: number, y1: number) => {
+      const p = result.mesh.positions;
+      let count = 0;
+      for (let i = 0; i < p.length; i += 3) {
+        if (Math.abs(p[i] - wall) < 1e-3 && Math.abs(p[i + 2] - 10) < 1e-3 && p[i + 1] > y0 && p[i + 1] < y1) count++;
+      }
+      return count;
+    };
+    expect(leftOnEdge(4, 8.5, 10.5), 'long arm, beyond the short arm\'s tip').toBe(0);
+    expect(leftOnEdge(4, 5.5, 8.5), 'long arm, beside the short arm').toBe(0);
+    expect(leftOnEdge(10, 5.5, 7.5), 'short arm').toBe(0);
+  });
+
+  it('keeps the cavity of a hollow part when its outside edges are beveled (24 mm cube, 20 mm void)', () => {
+    // The kernel put the result's shells back together with a union, and the union of
+    // a solid with the shell of a cavity inside it (a shell of negative volume) is the
+    // solid alone: every bevel of a hollow part came back solid.
+    const inner = cubeMesh(20);
+    for (let i = 0; i < inner.positions.length; i++) inner.positions[i] += 2;
+    const hollow = subtractMeshes(cubeMesh(24), inner);
+    const rims = convexAtLeast(buildTestEdgeTable(hollow), 20);
+    expect(rims.length).toBe(12);
+    const solid = 24 ** 3 - 20 ** 3;
+    for (const width of [0.5, 1.5]) {
+      const result = bevelMesh(hollow, rims, { ...PARAMS, width, clampOverlap: true });
+      expect(result.manifold, `width ${width}`).toBe(true);
+      expect(result.selfIntersections, `width ${width}`).toBe(0);
+      expect(result.shells, `width ${width}`).toBe(2);
+      expect(result.volumeBefore).toBeCloseTo(solid, 3);
+      // 12 rounded edges take about 12 x 24 x (1 - pi/4) x r^2 off the outside, nothing off the void
+      expect(result.volumeAfter, `width ${width}`).toBeLessThan(solid - 1);
+      expect(result.volumeAfter, `width ${width}`).toBeGreaterThan(solid - 12 * 24 * 0.2146 * width * width * 1.1);
+    }
+  });
+
+  it('imports a block with a blind slit 0.02 mm wide as the clean solid it is', () => {
+    // The sliver collapse took the slit's walls for tessellation slivers and merged them,
+    // which left a non-manifold edge where the slit ends: "not watertight", and 13 mm3 too
+    // much volume. The edge is now pulled apart (and, failing that, the repair is made again
+    // without the collapse), so the file is a closed solid whichever way it ends.
+    const lowered = (m: MeshData, dz: number): MeshData => {
+      const positions = Float32Array.from(m.positions);
+      for (let i = 2; i < positions.length; i += 3) positions[i] += dz;
+      return { positions, indices: m.indices };
+    };
+    const block = extrudeProfile([[0, 0], [20, 0], [20, 20], [0, 20]], 8);
+    const slit = lowered(extrudeProfile([[10, 5], [10.02, 5], [10.02, 15], [10, 15]], 0.5), 7.6);
+    const part = subtractMeshes(block, slit);
+    const analyzed = analyzeParsedStl(parseStl(meshToStl(part), 1e-4), 'slit');
+    expect(analyzed.meta.watertight).toBe(true);
+    // The slit holds 0.08 mm3; whether it is kept or closed, not 13 mm3 more than the block.
+    expect(analyzed.meta.volume).toBeGreaterThan(3199.9);
+    expect(analyzed.meta.volume).toBeLessThan(3200.001);
+    const ids = convexAtLeast(buildTestEdgeTable(analyzed.mesh), 20);
+    const result = bevelMesh(analyzed.mesh, ids, { ...PARAMS, width: 0.8, clampOverlap: true });
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+  });
+
+  it('rounds both corners at the root of a slot barely wider than two bevels (no pimple of the fillet left at one)', () => {
+    // 1.2 mm slot, bevels held to 0.6 mm by Auto-limit: the arcs of the two inside fillets take
+    // 1.08 of the floor edge's 1.2 mm. The second corner was refused its arc (the edge would
+    // have been left shorter than a quarter of what remained) and mitred, and the top of its
+    // fillet, uncut, stood as a pimple 0.1 mm across on the top face.
+    const lowered = (m: MeshData, dz: number): MeshData => {
+      const positions = Float32Array.from(m.positions);
+      for (let i = 2; i < positions.length; i += 3) positions[i] += dz;
+      return { positions, indices: m.indices };
+    };
+    const block = extrudeProfile([[0, 0], [3.6, 0], [3.6, 14], [0, 14]], 8);
+    const slot = lowered(extrudeProfile([[1.2, 3], [2.4, 3], [2.4, 15], [1.2, 15]], 12), -2);
+    const part = subtractMeshes(block, slot);
+    const table = buildTestEdgeTable(part);
+    const sharp: number[] = [];
+    for (let e = 0; e < table.count; e++) if ((table.convex[e] === 0 || table.convex[e] === 1) && table.dihedral[e] >= 20) sharp.push(e);
+    const result = bevelMesh(part, Uint32Array.from(sharp), { ...PARAMS, width: 0.7, clampOverlap: true });
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    expect(result.warnings.some((w) => w.code === 'bevel.mixedCorner')).toBe(false);
+    // no vertex of the result on the top face inside the mouth of the slot, near its root
+    const p = result.mesh.positions;
+    let onTop = 0;
+    for (let i = 0; i < p.length; i += 3) {
+      if (Math.abs(p[i + 2] - 8) < 1e-3 && p[i] > 1.21 && p[i] < 2.39 && p[i + 1] > 3 && p[i + 1] < 3.8) onTop++;
+    }
+    expect(onTop).toBe(0);
+  });
+
+  it('leaves no sliver triangle in a thin-walled box bevelled 0.04 mm (it had eight)', () => {
+    // The boolean leaves triangles whose three corners all but lie on one line, 20 mm long and a
+    // fraction of a micron tall (some read as zero-area once rounded to single precision): the
+    // kind of triangle a slicer reports. Flipped or collapsed away (see slivers.ts).
+    const outer = extrudeProfile([[0, 0], [30, 0], [30, 20], [0, 20]], 12);
+    const inner = extrudeProfile([[0.4, 0.4], [29.6, 0.4], [29.6, 19.6], [0.4, 19.6]], 12);
+    for (let i = 2; i < inner.positions.length; i += 3) inner.positions[i] += 0.4;
+    const part = subtractMeshes(outer, inner);
+    const table = buildTestEdgeTable(part);
+    const sharp: number[] = [];
+    for (let e = 0; e < table.count; e++) if ((table.convex[e] === 0 || table.convex[e] === 1) && table.dihedral[e] >= 20) sharp.push(e);
+    const slivers = (mesh: MeshData): number => {
+      const p = mesh.positions;
+      let count = 0;
+      for (let t = 0; t < mesh.indices.length; t += 3) {
+        const [a, b, c] = [0, 1, 2].map((k) => mesh.indices[t + k] * 3);
+        const u = [p[b] - p[a], p[b + 1] - p[a + 1], p[b + 2] - p[a + 2]];
+        const v = [p[c] - p[a], p[c + 1] - p[a + 1], p[c + 2] - p[a + 2]];
+        const w = [p[c] - p[b], p[c + 1] - p[b + 1], p[c + 2] - p[b + 2]];
+        const n = Math.hypot(u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]);
+        if (n / Math.max(Math.hypot(...u), Math.hypot(...v), Math.hypot(...w)) < 5e-4) count++;
+      }
+      return count;
+    };
+    const params = { ...PARAMS, width: 0.04, clampOverlap: true };
+    const kept = bevelMesh(part, Uint32Array.from(sharp), params, undefined, { slivers: false });
+    const tidied = bevelMesh(part, Uint32Array.from(sharp), params);
+    expect(tidied.manifold).toBe(true);
+    expect(tidied.selfIntersections).toBe(0);
+    expect(slivers(tidied.mesh)).toBe(0);
+    expect(slivers(kept.mesh)).toBeGreaterThan(0);
+    expect(Math.abs(tidied.volumeAfter - kept.volumeAfter)).toBeLessThan(1e-3);
+  });
+
   it('writes binary STL in millimetres without recentring', () => {
     const cube = cubeMesh(20);
     const buffer = meshToStl(cube);

@@ -101,16 +101,19 @@ function readBinary(view: DataView): { positions: Float32Array; indices: Uint32A
 
 function readAscii(text: string): { positions: Float32Array; indices: Uint32Array } {
   const out: number[] = [];
-  const re = /vertex\s+(-?[\d.eE+-]+)\s+(-?[\d.eE+-]+)\s+(-?[\d.eE+-]+)/g;
+  // A coordinate is a number or "nan" / "inf" (in any spelling an exporter has, "-nan(ind)"
+  // too), so a facet written with one of those keeps its place (as NaN) and costs one triangle,
+  // which the repair drops, not the whole file: the pattern used to skip such a line, shift
+  // every vertex after it by one and refuse the file with "not a multiple of 3 triangles".
+  // Anything else after the word is not a vertex: a solid called "Vertex Colored Model" is not one.
+  const coordinate = String.raw`([+-]?(?:[\d.]|nan|inf)\S*)`;
+  const re = new RegExp(String.raw`\bvertex\s+${coordinate}\s+${coordinate}\s+${coordinate}`, 'gi');
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
-    const x = Number(m[1]);
-    const y = Number(m[2]);
-    const z = Number(m[3]);
-    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
-      throw new Error('ASCII STL contains an invalid vertex coordinate');
+    for (let k = 1; k <= 3; k++) {
+      const x = Number(m[k]);
+      out.push(Number.isFinite(x) ? x : Number.NaN);
     }
-    out.push(x, y, z);
   }
   if (out.length === 0) throw new Error('STL contains no triangles');
   if (out.length % 9 !== 0) {

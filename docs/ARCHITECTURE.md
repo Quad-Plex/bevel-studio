@@ -21,8 +21,24 @@ each import. A job whose epoch no longer matches is answered with
 
 1. `src/engine/io/stl.ts` detects binary or ASCII STL, rejects ZIP/3MF by
    signature, parses millimetres and welds vertices at 1e-4 mm.
-2. `src/engine/repair/` fixes winding, drops duplicate and degenerate faces,
-   fills holes up to 64 edges and removes tiny shells.
+2. `src/engine/repair/` fixes winding, drops duplicate and degenerate faces (a face that comes
+   back wound the other way cancels the one kept: an internal wall between two bodies),
+   pulls bodies that share an edge apart into shells of their own (`sheets.ts`), joins
+   T-junctions (a vertex lying on a neighbouring triangle's edge splits that triangle) and
+   closes holes of up to 64 edges (`holes.ts`) *before* it splits the bow-tie vertices that
+   are left, so a hole that pinches at a vertex is one vertex and not two at one place. A walk
+   along a hole's edge is cut into simple loops where it passes a vertex twice. Each loop is
+   closed with the first of several caps that crosses nothing (`holeFill.ts`: the
+   triangulation that bends least away from the surface round the hole, every fold spread
+   thin and the folds few and flat, then a fan to the centroid), and nests the closed
+   shells (`nesting.ts`) before turning any inside-out one, since the wall of a cavity is
+   wound inward too and stays, and removes tiny shells. A result that is still open, or lost
+   three shells as debris, is repaired again, first without the sliver collapse (the walls of
+   a slit under 0.05 mm are not slivers) and then with a looser weld (1e-3, 3e-3, 1e-2 mm,
+   at most 0.03 % of the diagonal): corners that belong together but differ by more than
+   1e-4 mm leave a crack at every seam. The worker then asks the kernel to merge shells that
+   overlap or touch (`mergeShells`: one Manifold union, only when the shells' boxes meet and
+   the union differs from the parts) and repairs the union again.
 3. `src/engine/topo/` builds the canonical edge table: vertex pair, dihedral
    angle, convexity, flags and per-edge `maxWidth`.
 4. The worker keeps the source mesh, then posts render arrays and the edge
@@ -142,7 +158,15 @@ either is given up (`lost`), not retried.
    are bent onto the corner's face normals so its great circles are the sweeps'
    arc circles and the two surfaces meet vertex to vertex. A chain end's trim
    planes act only inside a tube that follows the chain's first edges from that
-   end (`endRegion`), never in a cube around the node.
+   end (`endRegion`), never in a cube around the node: the tube is no wider than the
+   room the chain leaves itself where it doubles back (a slot's two inner edges, joined
+   by the rim of the fillet in its root, are one chain whose far leg lies beside the
+   end) and stops following the chain once it has turned 50° from the end edge, so a
+   plane made for one edge's end never cuts the leg that runs back along the other side
+   of a corner. An inside fillet's
+   rim arc is given to each of its corners as long as the rim edge between two of them keeps a
+   tenth of a radius (`RIM_LEFT`): a slot barely wider than two bevels used to get an arc at
+   one corner and a mitre at the other, and the mitred one left a pimple of the fillet.
 3. **Boolean** (`bevel/kernel.ts`). Inside fillets (cut back to the part's convex
    hull first, since material is only ever added inside it; where one runs out
    through a wall, at a slant or not, only that wall ends it, so it meets the rims
@@ -150,7 +174,9 @@ either is given up (`lost`), not retried.
    outside cuts are unioned and subtracted; a cutter that is not a valid solid
    is left out and the boolean redone. Temporaries are freed as soon as they are
    spent, since the garbage collector cannot see the WASM heap filling. The
-   result is cleaned, welded and validated; when it is not watertight or has
+   result is cleaned, welded and validated (a cavity's wall is a shell of negative
+   volume: the shells of a result are never united, or a hollow part's void would go);
+   when it is not watertight or has
    crossing triangles (specks under 20 µm, and slivers lying within 30 µm of
    the surface they cross, are not counted), or triangles facing into the part (a thin
    membrane; counted with the BVH), the kernel retries without the leaning feet on the
@@ -164,7 +190,10 @@ either is given up (`lost`), not retried.
    triangles standing in a fold, so nothing moves by more than half the step
    (at most 2 % of the width), the part's own vertices never move, and the
    stitched mesh is dropped unless it is still a valid solid of the same volume
-   with no more crossings or inward-facing triangles than before. If the result
+   with no more crossings or inward-facing triangles than before. Last, `bevel/slivers.ts`
+   takes out the sliver triangles the cuts leave (three corners all but in a line, under
+   a micron tall): the long edge of each is flipped where that leaves two sound triangles over
+   the same four corners, and the short edge of a needle is collapsed, on the same terms. If the result
    (even narrowed) still crosses itself, the whole bevel is retried at 0.97, 0.6,
    0.4 and 0.2 of the width, with the width each edge got scaled too (also with
    Auto-limit off, whose planner limits, such as a chain's inside folding over, are
@@ -173,6 +202,13 @@ either is given up (`lost`), not retried.
 `npm run stress` (`tools/stress.ts`) runs random selections, widths, segments
 and profiles over ~35 shapes and the hook and reports every result that is not
 watertight, crosses itself or has inverted faces, with the case to replay.
+`npm run hostile` (`tools/hostile.ts`) is the other half: shapes the stress set
+does not have (hairpin slots, combs, fine tessellation, thin walls, knife edges,
+tiny steps, far-from-origin and micro parts) and damaged variants of simple parts
+(holes, T-junctions, noise between corners, inside-out, overlapping and nested
+shells, `nan`), taken through the app's own import path and scored on what the export
+gate cannot see: geometry changed far from the selection, geometry missing,
+creases off the surface, slivers, and removed volume that falls as the width grows.
 
 ## Reference acceptance
 
@@ -212,10 +248,10 @@ self-intersections, and fails when the shape drifts.
 | Path | Responsibility |
 |---|---|
 | `src/engine/io/stl.ts` | Parse, weld, STL serialisation |
-| `src/engine/repair/` | Mesh repair pipeline |
+| `src/engine/repair/` | Mesh repair pipeline: `repair.ts` (the steps), `holes.ts` / `holeFill.ts` (hole caps), `sheets.ts` (bodies that share an edge), `nesting.ts` (cavities) |
 | `src/engine/topo/` | Canonical edges (`edgeIndex.ts` is the typed hash both topology builders number them with), union-find, metadata |
 | `src/engine/exportGate.ts`, `resultCache.ts` | The export gate the worker applies, and the last-bevel cache that lets export reuse the preview |
-| `src/engine/bevel/` | Plan (`plan.ts`), sweeps and blends (`sweep.ts`), BVH (`bvh.ts`), boolean and validation (`kernel.ts`), closing of hairline steps (`stitch.ts`) |
+| `src/engine/bevel/` | Plan (`plan.ts`), sweeps and blends (`sweep.ts`), BVH (`bvh.ts`), boolean and validation (`kernel.ts`), closing of hairline steps (`stitch.ts`), sliver triangles (`slivers.ts`) |
 | `src/engine/worker.ts` | Session state, job serialisation, epoch checks |
 | `src/engine/client.ts` | Main-thread façade, coalescing, timeouts, errors |
 | `src/viewport/` | three.js scene, edge overlay, selection brush (`brush.ts`, `surface.ts`, `useEdgeSelection.ts`), mesh worker for BVH and normals (`meshWorker.ts`, `meshClient.ts`) |

@@ -19,6 +19,7 @@ npm run build        # typecheck, then vite build -> dist/
 npm run check        # typecheck + test
 npm run acceptance   # geometry release gate; exits non-zero on drift
 npm run stress       # random bevel cases; prints replayable failures
+npm run hostile      # damaged and awkward files through import + kernel (ONLY=comb,hollow to subset)
 npm run tauri -- dev # desktop shell against the dev server
 npm run desktop:linux    # portable AppImage -> dist-desktop/
 npm run desktop:windows  # portable .exe -> dist-desktop/ (cargo-xwin on Linux)
@@ -41,7 +42,9 @@ npm run version:check -- 0.9.0  # fail if they disagree
   block CI; set `BEVEL_HOOK_BUDGET_MS` to tighten it on a known-fast machine.
 - Browser checks (`tools/e2e-*.mjs`, `tools/shot.mjs`) are manual, not CI. Start
   `npm run preview -- --port 4173`; Chrome is auto-detected (set `CHROME_PATH`
-  to override).
+  to override). `tools/e2e-survey.mjs` drives the app on any STL like a person (drop,
+  All outside / inside, width, zoom) and `tools/render-stl.mjs` renders STLs with three.js
+  for close-ups; both take a JSON spec (see their headers).
 - Desktop builds need Rust stable. Linux additionally needs the WebKitGTK 4.1
   dev packages; Windows cross-builds need `cargo-xwin`,
   `rustup target add x86_64-pc-windows-msvc`, and Clang/LLVM/LLD. AppImages can

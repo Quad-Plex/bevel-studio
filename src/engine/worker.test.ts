@@ -3,6 +3,8 @@ import { resolve } from 'node:path';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import type { BevelKernelResult } from './bevel/kernel';
 import type { WorkerRequest, WorkerResponse } from './protocol';
+import { combineMeshes, invertMesh, makeCube } from './repair/testMeshes';
+import { meshToStl } from './bevel/kernel';
 import { DEFAULT_BEVEL, EDGE_CONVEX } from './types';
 
 // The kernel is real except for what a test asks it to get wrong: a width of 9 mm
@@ -139,5 +141,35 @@ describe('geometry worker', () => {
 
     const stale = await answer(send(job('preview', 0.4))); // carries the old epoch
     expect(stale).toMatchObject({ type: 'error', code: 'superseded' });
+  });
+
+  it('opens two cubes that overlap as the one solid they make, and says so', async () => {
+    // An assembly exported without a union: two closed shells that share space. Left
+    // apart, a bevel of the outline crossed itself wherever one cube's surface lay inside
+    // the other's (and the export gate refused it).
+    const overlapping = meshToStl(combineMeshes(makeCube(20), makeCube(20, [10, 6, 4])));
+    const imported = await answer(send({ type: 'import', buffer: overlapping, name: 'pile.stl' }));
+    if (imported.type !== 'imported') throw new Error('the cubes did not import');
+    expect(imported.result.meta.shells).toBe(1);
+    expect(imported.result.meta.watertight).toBe(true);
+    // two 20 mm cubes less the 10 x 14 x 16 mm they share
+    expect(imported.result.meta.volume).toBeCloseTo(16000 - 2240, 3);
+    expect(imported.result.warnings.map((warning) => warning.code)).toContain('shellsMerged');
+  });
+
+  it('leaves shells that are apart, and a cavity inside a solid, as they are', async () => {
+    const apart = await answer(
+      send({ type: 'import', buffer: meshToStl(combineMeshes(makeCube(10), makeCube(10, [30, 0, 0]))), name: 'two.stl' }),
+    );
+    if (apart.type !== 'imported') throw new Error('did not import');
+    expect(apart.result.meta.shells).toBe(2);
+    expect(apart.result.warnings.map((warning) => warning.code)).not.toContain('shellsMerged');
+
+    const hollow = await answer(
+      send({ type: 'import', buffer: meshToStl(combineMeshes(makeCube(24), invertMesh(makeCube(20, [2, 2, 2])))), name: 'hollow.stl' }),
+    );
+    if (hollow.type !== 'imported') throw new Error('did not import');
+    expect(hollow.result.meta.volume).toBeCloseTo(24 ** 3 - 20 ** 3, 3);
+    expect(hollow.result.warnings.map((warning) => warning.code)).not.toContain('shellsMerged');
   });
 });
