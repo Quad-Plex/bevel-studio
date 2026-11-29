@@ -107,6 +107,12 @@ export function repairMesh(input: MeshData): RepairResult {
   const orientation = orientConsistently(mesh, topology);
   stats.flippedTriangles += orientation.flipped;
   stats.windingConflicts = orientation.conflicts;
+  // Flipping a triangle swaps two of its corners in place, so the half-edge tables
+  // built before it no longer describe it. R5 reads them (its fans are made of
+  // half-edges) and, run on the stale tables, saw bow-ties that were not there and
+  // tore a mesh with a lot of flipped triangles apart; the tables the result carries
+  // would also have numbered the flipped triangles' edges differently from the kernel.
+  if (orientation.flipped > 0) topology = buildTopology(mesh);
 
   // R5 — split bow-tie vertices: one vertex per face fan.
   const split = splitNonManifoldVertices(mesh, topology);
@@ -133,6 +139,8 @@ export function repairMesh(input: MeshData): RepairResult {
     stats.droppedComponents = components.dropped;
     stats.droppedVolume = components.droppedVolume;
     topology = buildTopology(mesh);
+  } else if (components.flipped > 0) {
+    topology = buildTopology(mesh); // inside-out shells were turned in place, as in R4
   }
 
   // R8 — flip away cap slivers: a vertex lying within 0.05 mm of the opposite

@@ -1,3 +1,4 @@
+import { weld } from '../io/stl';
 import type { MeshData } from '../types';
 
 /**
@@ -117,4 +118,31 @@ export function makeGrid(nx: number, ny: number): MeshData {
     }
   }
   return { positions, indices };
+}
+
+/** A cube cut into `segments`² quads a face, 12 × segments² triangles, wound outwards. */
+export function subdividedCube(segments: number, size: number): MeshData {
+  const positions: number[] = [];
+  const indices: number[] = [];
+  const step = size / segments;
+  const faces: Array<(u: number, v: number) => [number, number, number]> = [
+    (u, v) => [size, u, v],
+    (u, v) => [0, v, u],
+    (u, v) => [v, size, u],
+    (u, v) => [u, 0, v],
+    (u, v) => [v, u, size],
+    (u, v) => [u, v, 0],
+  ];
+  for (const at of faces) {
+    for (let i = 0; i < segments; i++) {
+      for (let j = 0; j < segments; j++) {
+        const base = positions.length / 3;
+        for (const [u, v] of [[i, j], [i + 1, j], [i + 1, j + 1], [i, j + 1]]) positions.push(...at(u * step, v * step));
+        indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+      }
+    }
+  }
+  // quads are built apart: weld them into one surface, and let the repair pass
+  // make the winding of the six faces agree
+  return weld(new Float32Array(positions), new Uint32Array(indices));
 }

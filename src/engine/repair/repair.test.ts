@@ -1,6 +1,12 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { analyzeMesh } from '../analyze';
+import { parseStl } from '../io/stl';
+import { keyA, keyB, orderEdges } from '../topo/edgeOrder';
 import type { MeshData } from '../types';
 import { removeDuplicateFaces } from './repair';
+import { makeCube, subdividedCube } from './testMeshes';
 
 /** The string-keyed definition `removeDuplicateFaces` replaced. */
 function referenceDedupe(indices: Uint32Array): number[] {
@@ -56,5 +62,60 @@ describe('duplicate faces', () => {
     expect(Array.from(result.mesh.indices)).toEqual(expected);
     expect(result.removed).toBe((indices.length - expected.length) / 3);
     expect(result.removed).toBeGreaterThan(1000);
+  });
+});
+
+/** Swap two corners of every `every`-th triangle, starting at the first. */
+function flipEvery(mesh: MeshData, every: number): MeshData {
+  const indices = mesh.indices.slice();
+  for (let t = 0; t < indices.length / 3; t += every) {
+    const corner = indices[t * 3 + 1];
+    indices[t * 3 + 1] = indices[t * 3 + 2];
+    indices[t * 3 + 2] = corner;
+  }
+  return { positions: mesh.positions, indices };
+}
+
+describe('triangles wound the wrong way', () => {
+  const file = readFileSync(resolve(__dirname, '../../../public/fixtures/hook-base.stl'));
+  const hook = parseStl(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer).mesh;
+  const clean = analyzeMesh(hook, 'hook');
+
+  it.each([2, 3, 7])('are turned back without disturbing anything else (every %i-th flipped)', (every) => {
+    const fixed = analyzeMesh(flipEvery(hook, every), 'hook');
+    expect(fixed.meta.watertight).toBe(true);
+    expect(fixed.meta.triangles).toBe(clean.meta.triangles);
+    expect(fixed.meta.volume).toBeCloseTo(clean.meta.volume, 6);
+    expect(fixed.meta.edges).toBe(clean.meta.edges);
+    expect(fixed.repairs.map((record) => record.code).sort()).toEqual(['flipped', 'sliver']);
+    // a repair that "found" bow-ties and holes in a mesh that has none tore this apart
+    expect(fixed.repairs.some((record) => ['nonManifold', 'hole', 'shell'].includes(record.code))).toBe(false);
+  });
+
+  it('leaves the edge table numbered the way the kernel numbers the repaired mesh', () => {
+    for (const every of [2, 3, 5, 7]) {
+      const fixed = analyzeMesh(flipEvery(hook, every), 'hook');
+      const order = orderEdges(fixed.mesh.indices, fixed.mesh.positions.length / 3);
+      expect(fixed.edges.count).toBe(order.count);
+      for (let e = 0; e < order.count; e++) {
+        expect([fixed.edges.v[e * 2], fixed.edges.v[e * 2 + 1]]).toEqual([keyA(order.keys[e]), keyB(order.keys[e])]);
+      }
+    }
+  });
+
+  it('are turned back on a surface of thousands of triangles whose faces were wound against each other', () => {
+    // each face of the cube as one winding, the next face as the other
+    const cube = subdividedCube(20, 20);
+    const repaired = analyzeMesh(cube, 'cube');
+    expect(repaired.meta.watertight).toBe(true);
+    expect(repaired.meta.triangles).toBe(cube.indices.length / 3);
+    expect(repaired.meta.volume).toBeCloseTo(20 ** 3, 3);
+    expect(repaired.repairs.map((record) => record.code)).toEqual(['flipped']);
+  });
+
+  it('still takes an inside-out closed shell and turns it the right way out', () => {
+    const inside = analyzeMesh(flipEvery(makeCube(10), 1), 'cube');
+    expect(inside.meta.watertight).toBe(true);
+    expect(inside.meta.volume).toBeCloseTo(1000, 6);
   });
 });
