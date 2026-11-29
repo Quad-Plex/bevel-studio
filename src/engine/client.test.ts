@@ -69,18 +69,28 @@ function previewed(id: number): WorkerResponse {
 
 function setup(timeoutMs = 60_000) {
   FakeWorker.all = [];
+  const restarts: string[] = [];
   const client = new EngineClient({
     createWorker: () => new FakeWorker() as unknown as Worker,
     timeoutMs,
+    onRestart: (outcome) => restarts.push(outcome),
   });
-  return { client, worker: () => FakeWorker.all[FakeWorker.all.length - 1] };
+  return { client, restarts, worker: () => FakeWorker.all[FakeWorker.all.length - 1] };
 }
 
-async function open(client: EngineClient, worker: FakeWorker, epoch = 1): Promise<void> {
-  const pending = client.importStl(new ArrayBuffer(8), 'part.stl');
+/** An STL stand-in whose bytes say which file it is. */
+function file(...bytes: number[]): ArrayBuffer {
+  return Uint8Array.from(bytes).buffer;
+}
+
+async function open(client: EngineClient, worker: FakeWorker, epoch = 1, bytes = file(1, 2, 3, 4, 5, 6, 7, 8), name = 'part.stl'): Promise<void> {
+  const pending = client.importStl(bytes, name);
   worker.reply(imported(worker.last('import').id, epoch));
   await pending;
 }
+
+const bytesOf = (request: WorkerRequest): number[] => Array.from(new Uint8Array((request as { buffer: ArrayBuffer }).buffer));
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 describe('engine client', () => {
   beforeEach(() => {
@@ -140,19 +150,110 @@ describe('engine client', () => {
     expect((worker().last('preview') as { epoch: number }).epoch).toBe(2);
   });
 
-  it('reports a worker failure to every waiting request, then starts a fresh worker', async () => {
-    const { client, worker } = setup();
-    await open(client, worker());
+  it('replaces a worker that crashed and puts the open file into the new one', async () => {
+    const { client, restarts, worker } = setup();
+    await open(client, worker(), 1, file(9, 8, 7, 6), 'hook.stl');
 
     const waiting = client.preview(Uint32Array.of(1), DEFAULT_BEVEL).catch((error: unknown) => error);
     worker().error('out of memory');
     expect(await waiting).toMatchObject({ message: 'out of memory' });
     expect(FakeWorker.all[0].terminated).toBe(true);
 
-    void client.preview(Uint32Array.of(1), DEFAULT_BEVEL);
+    // the new worker is sent the file again, from the copy the client kept
     expect(FakeWorker.all).toHaveLength(2);
-    // a new worker holds no document: the epoch starts over
-    expect((worker().last('preview') as { epoch: number }).epoch).toBe(0);
+    const reimport = worker().last('import') as { name: string; id: number };
+    expect(reimport.name).toBe('hook.stl');
+    expect(bytesOf(reimport as WorkerRequest)).toEqual([9, 8, 7, 6]);
+    expect(restarts).toEqual([]);
+
+    // a preview asked for meanwhile waits for it, and then carries the new document's epoch
+    void client.preview(Uint32Array.of(1), DEFAULT_BEVEL);
+    expect(worker().sent.filter((request) => request.type === 'preview')).toHaveLength(0);
+    worker().reply(imported(reimport.id, 1));
+    await settle();
+    expect(restarts).toEqual(['recovered']);
+    expect((worker().last('preview') as { epoch: number }).epoch).toBe(1);
+  });
+
+  it('replaces a worker that never answers, and an export waits for the restored file', async () => {
+    vi.useFakeTimers();
+    const { client, restarts, worker } = setup(5_000);
+    const opening = client.importStl(file(4, 4), 'part.stl');
+    worker().reply(imported(worker().last('import').id, 1));
+    await opening;
+
+    const hung = client.preview(Uint32Array.of(1), DEFAULT_BEVEL).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(5_001);
+    expect(await hung).toMatchObject({ message: expect.stringMatching(/did not answer in time and was restarted/) });
+    expect(FakeWorker.all).toHaveLength(2);
+    expect(FakeWorker.all[0].terminated).toBe(true);
+
+    const exporting = client.exportStl(Uint32Array.of(1), DEFAULT_BEVEL);
+    expect(worker().sent.filter((request) => request.type === 'export')).toHaveLength(0);
+    worker().reply(imported(worker().last('import').id, 1));
+    await vi.advanceTimersByTimeAsync(1);
+    const sent = worker().last('export') as { id: number; epoch: number };
+    expect(sent.epoch).toBe(1);
+    worker().reply({ id: sent.id, type: 'exported', bytes: new ArrayBuffer(4), name: 'part-beveled.stl' });
+    await expect(exporting).resolves.toMatchObject({ name: 'part-beveled.stl' });
+    expect(restarts).toEqual(['recovered']);
+  });
+
+  it('restores the file that was open when a new one is what hung the worker', async () => {
+    const { client, restarts, worker } = setup();
+    await open(client, worker(), 1, file(1, 1, 1), 'first.stl');
+    const second = client.importStl(file(2, 2, 2), 'second.stl').catch((error: unknown) => error);
+    worker().error('stack overflow');
+    expect(await second).toMatchObject({ message: 'stack overflow' });
+    const reimport = worker().last('import') as { name: string; id: number };
+    expect(reimport.name).toBe('first.stl');
+    expect(bytesOf(reimport as WorkerRequest)).toEqual([1, 1, 1]);
+    worker().reply(imported(reimport.id, 1));
+    await settle();
+    expect(restarts).toEqual(['recovered']);
+  });
+
+  it('gives the file up, rather than loop, when the replacement fails too', async () => {
+    const { client, restarts, worker } = setup();
+    await open(client, worker());
+    void client.preview(Uint32Array.of(1), DEFAULT_BEVEL).catch(() => undefined);
+    worker().error('first crash');
+    expect(FakeWorker.all).toHaveLength(2);
+
+    worker().error('second crash'); // while it was loading the file again
+    await settle();
+    expect(restarts).toEqual(['lost']);
+    expect(FakeWorker.all).toHaveLength(2); // no third attempt
+
+    // later calls start a worker with no document, which says so
+    void client.preview(Uint32Array.of(1), DEFAULT_BEVEL).catch(() => undefined);
+    await settle();
+    expect(FakeWorker.all).toHaveLength(3);
+    expect((FakeWorker.all[2].last('preview') as { epoch: number }).epoch).toBe(0);
+  });
+
+  it('gives the file up when the replacement never answers either', async () => {
+    vi.useFakeTimers();
+    const { client, restarts, worker } = setup(5_000);
+    const opening = client.importStl(file(5), 'part.stl');
+    worker().reply(imported(worker().last('import').id, 1));
+    await opening;
+
+    void client.preview(Uint32Array.of(1), DEFAULT_BEVEL).catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(5_001); // the first worker hangs
+    expect(FakeWorker.all).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(5_001); // so does the one that was given the file again
+    expect(restarts).toEqual(['lost']);
+    expect(FakeWorker.all).toHaveLength(2);
+  });
+
+  it('has nothing to restore when no file was open', async () => {
+    const { client, restarts, worker } = setup();
+    const importing = client.importStl(file(1), 'part.stl').catch((error: unknown) => error);
+    worker().error('boom');
+    expect(await importing).toMatchObject({ message: 'boom' });
+    expect(FakeWorker.all).toHaveLength(1); // nothing was started in its place
+    expect(restarts).toEqual([]);
   });
 
   it('gives up on a worker that never answers', async () => {

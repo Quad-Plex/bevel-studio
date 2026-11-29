@@ -20,6 +20,8 @@ export function useLivePreview(): void {
   const segments = useApp((state) => state.params.segments);
   const profile = useApp((state) => state.params.profile);
   const clampOverlap = useApp((state) => state.params.clampOverlap);
+  // bumped when the geometry worker was replaced, which loses the preview it was making
+  const previewNonce = useApp((state) => state.previewNonce);
 
   useEffect(() => {
     if (!edges || !selected) return;
@@ -68,5 +70,5 @@ export function useLivePreview(): void {
       cancelled = true;
       window.clearTimeout(handle);
     };
-  }, [edges, selected, width, segments, profile, clampOverlap]);
+  }, [edges, selected, width, segments, profile, clampOverlap, previewNonce]);
 }

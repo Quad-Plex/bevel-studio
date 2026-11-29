@@ -13,6 +13,15 @@ export function getEngine(): EngineClient {
       createWorker: () =>
         new Worker(new URL('../engine/worker.ts', import.meta.url), { type: 'module' }),
       onProgress: (stage, value) => useApp.getState().setProgress({ stage, value }),
+      onRestart: (outcome) => {
+        const state = useApp.getState();
+        if (outcome === 'recovered') {
+          state.setNotice('The geometry worker stopped responding and was restarted.');
+          state.refreshPreview();
+        } else {
+          state.setError('The geometry worker stopped responding and the file could not be restored. Open it again.');
+        }
+      },
     });
   }
   return client;

@@ -90,6 +90,8 @@ export interface AppStore {
   helpOpen: boolean;
   /** Bumped to ask the viewport to open its file picker (button, Ctrl+O). */
   openRequest: number;
+  /** Bumped to have the preview made again with nothing else changed (see `refreshPreview`). */
+  previewNonce: number;
 
   setTool(tool: Tool): void;
   setNavHeld(on: boolean): void;
@@ -103,6 +105,8 @@ export interface AppStore {
   setNotice(text: string | null): void;
   setHelpOpen(on: boolean): void;
   requestOpen(): void;
+  /** Make the preview again: the geometry worker was replaced and what it was working on is gone. */
+  refreshPreview(): void;
 
   beginImport(fileName: string): void;
   setImported(
@@ -180,6 +184,7 @@ export const useApp = create<AppStore>((set, get) => ({
   notice: null,
   helpOpen: false,
   openRequest: 0,
+  previewNonce: 0,
 
   setTool: (tool) => set({ tool }),
   setNavHeld: (navHeld) => set((s) => (s.navHeld === navHeld ? s : { navHeld })),
@@ -218,6 +223,7 @@ export const useApp = create<AppStore>((set, get) => ({
   setNotice: (text) => set({ notice: text ? { id: ++noticeCount, text } : null }),
   setHelpOpen: (helpOpen) => set({ helpOpen }),
   requestOpen: () => set((s) => ({ openRequest: s.openRequest + 1 })),
+  refreshPreview: () => set((s) => ({ previewNonce: s.previewNonce + 1 })),
 
   // The name being read is kept apart from `fileName`: the open document keeps
   // its own name until the new one has actually loaded.
