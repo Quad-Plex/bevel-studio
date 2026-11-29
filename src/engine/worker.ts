@@ -2,6 +2,7 @@
 import { parseStl } from './io/stl';
 import { analyzeParsedStl } from './analyze';
 import { bevelMesh, initKernel, meshToStl, releaseMesh, type BevelKernelResult } from './bevel/kernel';
+import { countSelfIntersections } from './bevel/selfIntersection';
 import { exportBlocker } from './exportGate';
 import { edgeTableToBuffers, type WorkerRequest, type WorkerResponse } from './protocol';
 import { LastResult } from './resultCache';
@@ -145,6 +146,13 @@ async function exportStl(request: Extract<WorkerRequest, { type: 'export' }>): P
 
   progress('Applying bevel', 0.3);
   const result = bevel(source, request);
+  // A result too large to be checked for crossing triangles while it was edited
+  // is checked now, before anything is written (the answer is kept with it).
+  if (result.manifold && result.meta.watertight && !result.crossingsChecked) {
+    progress('Checking for crossing triangles', 0.6);
+    result.selfIntersections = countSelfIntersections(result.mesh);
+    result.crossingsChecked = true;
+  }
   // The last word on the export gate: the main thread checks the preview it has,
   // which may be a step behind the parameters this job carries.
   const blocked = exportBlocker(result.manifold && result.meta.watertight, result.selfIntersections ?? 0);

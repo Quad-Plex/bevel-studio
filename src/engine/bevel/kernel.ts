@@ -123,12 +123,21 @@ export interface BevelKernelOptions {
   stitch?: boolean;
 }
 
+/**
+ * Results up to this many triangles are checked for crossing triangles and
+ * inward-facing ones while the bevel is made (every attempt, so a defect can be
+ * retried away). Above it the checks would dominate a live preview; the crossing
+ * check, which is the one that gates export, runs again at export for any size
+ * (see `crossingsChecked`).
+ */
+export const CHECK_MAX_TRIANGLES = 20_000;
+
 /** How much narrower the whole bevel is tried when the full width still crosses itself. */
 const NARROWER = [0.97, 0.6, 0.4, 0.2];
 /**
  * A rolling-ball rim (see CanalSpec in sweep.ts) is only used on parts of up to this many
  * triangles. Its result is trusted only because it is checked for crossings and inward-facing
- * triangles, and those checks stop at 20 000 triangles; the rim adds a few thousand.
+ * triangles, and those checks stop at CHECK_MAX_TRIANGLES; the rim adds a few thousand.
  */
 const RIM_CANAL_MAX_TRIANGLES = 12_000;
 /** The narrower attempts stop once they would take the whole bevel past this (a live preview must stay responsive). */
@@ -150,7 +159,12 @@ export interface BevelKernelResult extends BevelResult {
   endTapers?: Uint8Array;
   /** vertex blends (rounded corners) in the result */
   corners?: number;
-  /** triangles whose front faces into the part (0 unless a membrane was left; not counted above 20 000 triangles) */
+  /**
+   * Whether `selfIntersections` was counted. It is not for a result above
+   * CHECK_MAX_TRIANGLES (then it reads 0): the worker counts them at export.
+   */
+  crossingsChecked?: boolean;
+  /** triangles whose front faces into the part (0 unless a membrane was left; not counted above CHECK_MAX_TRIANGLES) */
   insideFacing?: number;
   /** edges collapsed to close hairline steps between cutter surfaces (see stitch.ts) */
   stitched?: number;
@@ -655,7 +669,7 @@ function cleanupParts(
           // together enough to cross, or leave a triangle facing into the part. (The
           // same checks as on the result, which skip the very large ones.)
           const defects = (m: MeshData): number =>
-            m.indices.length / 3 > 20_000 ? 0 : countSelfIntersections(m) + countInsideFacingFast(m);
+            m.indices.length / 3 > CHECK_MAX_TRIANGLES ? 0 : countSelfIntersections(m) + countInsideFacingFast(m);
           if (defects(stitchedMesh.mesh) > 0 && defects(stitchedMesh.mesh) > defects(final.mesh)) accepted = false;
         }
         if (accepted && trial && stitchedMesh) {
@@ -1150,7 +1164,7 @@ function bevelOnce(
   // still have triangles passing through each other. Only check small results
   // (the O(n²) SAT pass would dominate a million-triangle export).
   const crossings = (a: Attempt): number => {
-    if (!a.ok || a.mesh.indices.length / 3 > 20_000) return 0;
+    if (!a.ok || a.mesh.indices.length / 3 > CHECK_MAX_TRIANGLES) return 0;
     if (a.crossings === undefined) {
       const points: Vec3[] = [];
       const { positions: p, indices: idx } = a.mesh;
@@ -1168,7 +1182,7 @@ function bevelOnce(
   // a wall, is closed and does not cross anything, but its triangles face into the
   // part. It is a defect to retry away like a crossing, though not one that blocks export.
   const insideFacing = (a: Attempt): number => {
-    if (!a.ok || a.mesh.indices.length / 3 > 20_000) return 0;
+    if (!a.ok || a.mesh.indices.length / 3 > CHECK_MAX_TRIANGLES) return 0;
     if (a.inside === undefined) a.inside = countInsideFacingFast(a.mesh);
     return a.inside;
   };
@@ -1181,7 +1195,7 @@ function bevelOnce(
   // The rolling-ball rim is the more exact rim and the less tried: a result with
   // any defect (or a rim that could not be built) is made again with the chain of
   // facet sweeps, which is valid if rough at a steep slant.
-  if (plan.rimArcs.length > 0 && (!first.ok || first.failedCorners > 0 || first.mesh.indices.length / 3 > 20_000 || defects(first) > 0)) {
+  if (plan.rimArcs.length > 0 && (!first.ok || first.failedCorners > 0 || first.mesh.indices.length / 3 > CHECK_MAX_TRIANGLES || defects(first) > 0)) {
     // (the base solid is cached and is what a failed boolean hands back: it is not ours to free)
     releaseAttempts();
     return bevelOnce(mesh, edgeIds, params, maxWidth, { ...options, rimCanal: false });
@@ -1342,7 +1356,15 @@ function bevelOnce(
 
   const triangleCount = chosen.mesh.indices.length / 3;
   const selfIntersections = crossings(chosen);
+  const crossingsChecked = triangleCount <= CHECK_MAX_TRIANGLES;
   const facingInside = insideFacing(chosen);
+  if (chosen.ok && !crossingsChecked) {
+    warnings.push({
+      code: 'bevel.crossingsDeferred',
+      severity: 'info',
+      message: `The result has ${triangleCount.toLocaleString('en-US')} triangles: it is checked for crossing triangles when you export, not while you edit.`,
+    });
+  }
   if (facingInside > 0) {
     warnings.push({
       code: 'bevel.insideFacing',
@@ -1376,6 +1398,7 @@ function bevelOnce(
     volumeAfter: chosen.volume,
     manifold: chosen.ok,
     selfIntersections,
+    crossingsChecked,
     insideFacing: facingInside,
     stitched: chosen.stitched ?? 0,
     rimArcs: plan.rimArcs.length,

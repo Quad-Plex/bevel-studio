@@ -9,6 +9,11 @@ import { DEFAULT_BEVEL, EDGE_CONVEX } from './types';
 // is answered with a result that is not a closed solid, and one of 8 mm with one
 // whose triangles cross.
 const calls = vi.hoisted(() => ({ bevel: 0, released: 0 }));
+// two triangles passing through each other, as a mesh
+const CROSSING = vi.hoisted(() => ({
+  positions: new Float32Array([0, 0, 0, 10, 0, 0, 0, 10, 0, 2, -5, -5, 2, 5, -5, 2, 0, 5]),
+  indices: new Uint32Array([0, 1, 2, 3, 4, 5]),
+}));
 vi.mock('./bevel/kernel', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./bevel/kernel')>();
   return {
@@ -17,6 +22,9 @@ vi.mock('./bevel/kernel', async (importOriginal) => {
       calls.bevel++;
       const result = actual.bevelMesh(...args);
       const width = args[2].width;
+      // a result above the checked size that does cross, and one that does not
+      if (width === 7) return { ...result, crossingsChecked: false, selfIntersections: 0, mesh: CROSSING };
+      if (width === 6) return { ...result, crossingsChecked: false, selfIntersections: 0 };
       if (width === 9) return { ...result, manifold: false, meta: { ...result.meta, watertight: false } };
       if (width === 8) return { ...result, selfIntersections: 3 };
       return result;
@@ -111,6 +119,14 @@ describe('geometry worker', () => {
   it('refuses to write a result whose triangles cross', async () => {
     const reply = await answer(send(job('export', 8)));
     expect(reply).toMatchObject({ type: 'error', message: expect.stringMatching(/crosses itself \(3 triangle pairs\)/) });
+  });
+
+  it('counts the crossings of a result too large to have been checked, before it writes anything', async () => {
+    const refused = await answer(send(job('export', 7)));
+    expect(refused).toMatchObject({ type: 'error', message: expect.stringMatching(/crosses itself \(1 triangle pair\)/) });
+
+    const written = await answer(send(job('export', 6)));
+    expect(written.type).toBe('exported');
   });
 
   it('answers a job for a document that has been replaced with a superseded error, and releases the old solids', async () => {

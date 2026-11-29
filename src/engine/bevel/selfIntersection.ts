@@ -1,13 +1,29 @@
 import type { MeshData } from '../types';
 
+/** From this many triangles on, candidate pairs come from a uniform grid, not a sweep. */
+const GRID_MIN_TRIANGLES = 4096;
+/** A triangle whose box spans more cells than this is tested against everything instead of being binned. */
+const BIG_SPAN = 64;
+
+export interface IntersectionOptions {
+  /** Force the broad phase: a grid, or a sweep along x. By default it follows the size of the mesh. */
+  broadPhase?: 'grid' | 'sweep';
+}
+
 /**
  * SAT self-intersection count, ported from the M0 spike. A mesh can be
  * topologically manifold (Manifold.status() === "NoError") and still have
  * triangles passing through each other, so this is a separate release gate.
+ *
+ * Which pairs get the exact test is a matter of two cheap passes: a broad phase
+ * proposes pairs whose boxes meet, and the same predicates as ever decide them.
+ * Both broad phases propose exactly the pairs an all-pairs loop would pass on, so
+ * the count does not depend on the size of the mesh or on which one ran.
  */
 export function countSelfIntersections(
   mesh: MeshData,
   onHit?: (a: number, b: number) => void,
+  options: IntersectionOptions = {},
 ): number {
   const { positions: p, indices: idx } = mesh;
   const T = idx.length / 3;
@@ -37,37 +53,165 @@ export function countSelfIntersections(
   const eps = 1e-7;
   let hits = 0;
 
-  // Sweep along x: with the triangles sorted by the low end of their box, the ones
-  // that can meet triangle `i` are those that follow it until a box starts past the
-  // end of its own. The pairs tested (and so the count) are the ones the all-pairs
-  // loop would test, in any order; at 20 000 triangles that loop was 2·10⁸ box tests
-  // for every preview.
-  const order = new Uint32Array(T);
-  for (let t = 0; t < T; t++) order[t] = t;
-  order.sort((a, b) => box[a * 6] - box[b * 6] || a - b);
+  const meet = (i: number, j: number): boolean =>
+    !(
+      box[i * 6] > box[j * 6 + 3] + eps || box[j * 6] > box[i * 6 + 3] + eps ||
+      box[i * 6 + 1] > box[j * 6 + 4] + eps || box[j * 6 + 1] > box[i * 6 + 4] + eps ||
+      box[i * 6 + 2] > box[j * 6 + 5] + eps || box[j * 6 + 2] > box[i * 6 + 5] + eps
+    );
 
-  for (let s = 0; s < T; s++) {
-    const i = order[s];
-    const reach = box[i * 6 + 3] + eps;
-    for (let r = s + 1; r < T; r++) {
-      const j = order[r];
-      if (box[j * 6] > reach) break;
-      if (
-        box[i * 6 + 1] > box[j * 6 + 4] + eps || box[j * 6 + 1] > box[i * 6 + 4] + eps ||
-        box[i * 6 + 2] > box[j * 6 + 5] + eps || box[j * 6 + 2] > box[i * 6 + 5] + eps
-      ) continue;
-      // test each pair the way the index order does, so the verdict never depends on the sweep
-      const lo = i < j ? i : j;
-      const hi = i < j ? j : i;
-      if (sharesVertex(idx, lo, hi)) continue;
-      if (smallerTriangleIsASpeck(c, lo, hi)) continue;
-      if (trianglesIntersect(c, lo, hi)) {
-        hits++;
-        onHit?.(lo, hi);
+  // The pair is tested in index order whichever broad phase found it, so the
+  // verdict never depends on how it was found.
+  const decide = (i: number, j: number): void => {
+    const lo = i < j ? i : j;
+    const hi = i < j ? j : i;
+    if (sharesVertex(idx, lo, hi)) return;
+    if (clearOfPlane(c, lo, hi) || clearOfPlane(c, hi, lo)) return;
+    if (coplanarApart(c, lo, hi)) return;
+    if (smallerTriangleIsASpeck(c, lo, hi)) return;
+    if (trianglesIntersect(c, lo, hi)) {
+      hits++;
+      onHit?.(lo, hi);
+    }
+  };
+
+  const grid = (options.broadPhase ?? (T >= GRID_MIN_TRIANGLES ? 'grid' : 'sweep')) === 'grid';
+  if (grid) {
+    gridPairs(T, box, eps, meet, decide);
+  } else {
+    // Sweep along x: with the triangles sorted by the low end of their box, the ones
+    // that can meet triangle `i` are those that follow it until a box starts past the
+    // end of its own.
+    const order = new Uint32Array(T);
+    for (let t = 0; t < T; t++) order[t] = t;
+    order.sort((a, b) => box[a * 6] - box[b * 6] || a - b);
+    for (let s = 0; s < T; s++) {
+      const i = order[s];
+      const reach = box[i * 6 + 3] + eps;
+      for (let r = s + 1; r < T; r++) {
+        const j = order[r];
+        if (box[j * 6] > reach) break;
+        if (meet(i, j)) decide(i, j);
       }
     }
   }
   return hits;
+}
+
+/**
+ * Broad phase on a uniform grid sized to the triangles themselves, so a mesh of any
+ * size costs about what its triangles do rather than what all their pairs do (the
+ * sweep along one axis is quadratic on a part that is wide in the other two).
+ *
+ * Each triangle is listed in every cell its box (grown by `eps`) touches. Two
+ * triangles that meet share at least one cell, and a pair is passed on only from the
+ * cell that holds the low corner of the overlap of their boxes, so each pair is
+ * proposed once. A triangle that spans more than BIG_SPAN cells (a cap across the
+ * whole part) stays out of the grid and is tried against every other instead.
+ */
+function gridPairs(
+  T: number,
+  box: Float64Array,
+  eps: number,
+  meet: (i: number, j: number) => boolean,
+  decide: (i: number, j: number) => void,
+): void {
+  if (T < 2) return;
+  const low = [Infinity, Infinity, Infinity];
+  const high = [-Infinity, -Infinity, -Infinity];
+  let extentSum = 0;
+  for (let t = 0; t < T; t++) {
+    let widest = 0;
+    for (let k = 0; k < 3; k++) {
+      const a = box[t * 6 + k];
+      const b = box[t * 6 + 3 + k];
+      if (a < low[k]) low[k] = a;
+      if (b > high[k]) high[k] = b;
+      if (b - a > widest) widest = b - a;
+    }
+    extentSum += widest;
+  }
+  if (!(high[0] >= low[0]) || !Number.isFinite(extentSum)) return;
+
+  // Cells about twice the average triangle, grown until there are at most ~4 per triangle.
+  let h = Math.max((2 * extentSum) / T, 1e-6);
+  const dims = [1, 1, 1];
+  for (;;) {
+    for (let k = 0; k < 3; k++) dims[k] = Math.max(1, Math.ceil((high[k] - low[k]) / h));
+    if (dims[0] * dims[1] * dims[2] <= 4 * T + 64) break;
+    h *= 1.25;
+  }
+  const cellIndex = (k: number, value: number): number =>
+    Math.min(dims[k] - 1, Math.max(0, Math.floor((value - low[k]) / h)));
+
+  const first = new Int32Array(T * 3);
+  const last = new Int32Array(T * 3);
+  const big: number[] = [];
+  const isBig = new Uint8Array(T);
+  const cells = dims[0] * dims[1] * dims[2];
+  const start = new Uint32Array(cells + 1);
+  for (let t = 0; t < T; t++) {
+    let span = 1;
+    for (let k = 0; k < 3; k++) {
+      first[t * 3 + k] = cellIndex(k, box[t * 6 + k] - eps);
+      last[t * 3 + k] = cellIndex(k, box[t * 6 + 3 + k] + eps);
+      span *= last[t * 3 + k] - first[t * 3 + k] + 1;
+    }
+    if (span > BIG_SPAN) {
+      isBig[t] = 1;
+      big.push(t);
+      continue;
+    }
+    for (let z = first[t * 3 + 2]; z <= last[t * 3 + 2]; z++) {
+      for (let y = first[t * 3 + 1]; y <= last[t * 3 + 1]; y++) {
+        const row = (z * dims[1] + y) * dims[0];
+        for (let x = first[t * 3]; x <= last[t * 3]; x++) start[row + x + 1]++;
+      }
+    }
+  }
+  for (let cell = 0; cell < cells; cell++) start[cell + 1] += start[cell];
+  const fill = start.slice(0, cells);
+  const members = new Uint32Array(start[cells]);
+  for (let t = 0; t < T; t++) {
+    if (isBig[t]) continue;
+    for (let z = first[t * 3 + 2]; z <= last[t * 3 + 2]; z++) {
+      for (let y = first[t * 3 + 1]; y <= last[t * 3 + 1]; y++) {
+        const row = (z * dims[1] + y) * dims[0];
+        for (let x = first[t * 3]; x <= last[t * 3]; x++) members[fill[row + x]++] = t;
+      }
+    }
+  }
+
+  for (let z = 0; z < dims[2]; z++) {
+    for (let y = 0; y < dims[1]; y++) {
+      for (let x = 0; x < dims[0]; x++) {
+        const cell = (z * dims[1] + y) * dims[0] + x;
+        const from = start[cell];
+        const to = start[cell + 1];
+        for (let p = from; p < to; p++) {
+          const i = members[p];
+          for (let q = p + 1; q < to; q++) {
+            const j = members[q];
+            if (!meet(i, j)) continue;
+            // only the cell holding the low corner of the overlap proposes the pair
+            if (
+              cellIndex(0, Math.max(box[i * 6], box[j * 6])) !== x ||
+              cellIndex(1, Math.max(box[i * 6 + 1], box[j * 6 + 1])) !== y ||
+              cellIndex(2, Math.max(box[i * 6 + 2], box[j * 6 + 2])) !== z
+            ) continue;
+            decide(i, j);
+          }
+        }
+      }
+    }
+  }
+
+  for (const b of big) {
+    for (let t = 0; t < T; t++) {
+      if (t === b || (isBig[t] && t < b)) continue;
+      if (meet(b, t)) decide(b, t);
+    }
+  }
 }
 
 /**
@@ -114,6 +258,134 @@ function smallerTriangleIsASpeck(c: Float64Array, i: number, j: number): boolean
 const SHALLOW_AREA = 0.05;
 const SHALLOW = 0.03;
 
+/**
+ * Positions are float32 millimetres and the kernel welds the result at 1e-3 mm
+ * (WELD_TOLERANCE in kernel.ts). A vertex within 30 µm of the other triangle's
+ * plane (the scale below which no printer resolves a surface, and of the boolean's
+ * own rounding where several cutters meet) is part of the surface, not a crossing.
+ * Such pairs are classified as coplanar and go through the 2-D overlap test instead
+ * of the 3-D SAT, which cannot tell a contact from a crossing. This is a
+ * classification scale, not a blanket intersection tolerance: a real crossing has
+ * vertices well on both sides.
+ */
+const CONTACT_EPS = 1e-3;
+
+/**
+ * True when all three corners of triangle `b` lie farther than CONTACT_EPS to one
+ * side of triangle `a`'s plane: then nothing of `b` can touch `a`, and
+ * `trianglesIntersect` answers false for the pair whatever the rest of its tests
+ * say. It is that function's own first test, done on plain numbers: nearly every
+ * pair a broad phase proposes is cleared here, without the dozens of small arrays
+ * the full test builds. The plane is made exactly as there (cross of AB and BC).
+ */
+function clearOfPlane(c: Float64Array, a: number, b: number): boolean {
+  const o = a * 9;
+  const abx = c[o + 3] - c[o];
+  const aby = c[o + 4] - c[o + 1];
+  const abz = c[o + 5] - c[o + 2];
+  const bcx = c[o + 6] - c[o + 3];
+  const bcy = c[o + 7] - c[o + 4];
+  const bcz = c[o + 8] - c[o + 5];
+  const nx = aby * bcz - abz * bcy;
+  const ny = abz * bcx - abx * bcz;
+  const nz = abx * bcy - aby * bcx;
+  const l = Math.hypot(nx, ny, nz);
+  if (l < 1e-14) return false; // degenerate: the full test makes the call
+  let above = 0;
+  let below = 0;
+  for (let k = 0; k < 3; k++) {
+    const q = b * 9 + k * 3;
+    const d = ((c[q] - c[o]) * nx + (c[q + 1] - c[o + 1]) * ny + (c[q + 2] - c[o + 2]) * nz) / l;
+    if (d > CONTACT_EPS) above++;
+    else if (d < -CONTACT_EPS) below++;
+  }
+  return above === 3 || below === 3;
+}
+
+const planeA = new Float64Array(3);
+const planeB = new Float64Array(3);
+const outlineP = new Float64Array(6);
+const outlineQ = new Float64Array(6);
+
+/** Unit-free normal of triangle `t` (cross of AB and BC, as `trianglesIntersect` has it) into `out`; its length. */
+function normalOf(c: Float64Array, t: number, out: Float64Array): number {
+  const o = t * 9;
+  const abx = c[o + 3] - c[o];
+  const aby = c[o + 4] - c[o + 1];
+  const abz = c[o + 5] - c[o + 2];
+  const bcx = c[o + 6] - c[o + 3];
+  const bcy = c[o + 7] - c[o + 4];
+  const bcz = c[o + 8] - c[o + 5];
+  out[0] = aby * bcz - abz * bcy;
+  out[1] = abz * bcx - abx * bcz;
+  out[2] = abx * bcy - aby * bcx;
+  return Math.hypot(out[0], out[1], out[2]);
+}
+
+/** Whether all three corners of triangle `b` are within CONTACT_EPS of triangle `a`'s plane. */
+function onPlane(c: Float64Array, a: number, b: number, normal: Float64Array, length: number): boolean {
+  const o = a * 9;
+  for (let k = 0; k < 3; k++) {
+    const q = b * 9 + k * 3;
+    const d = ((c[q] - c[o]) * normal[0] + (c[q + 1] - c[o + 1]) * normal[1] + (c[q + 2] - c[o + 2]) * normal[2]) / length;
+    if (!(Math.abs(d) <= CONTACT_EPS)) return false;
+  }
+  return true;
+}
+
+/**
+ * Two triangles lying in one plane (the neighbours across a flat face of a large
+ * part, whose boxes touch) whose outlines are plainly apart: `trianglesIntersect`
+ * would run its 2-D separating-axis test and answer false, which this does with no
+ * allocation. False is "do not know": the pair may overlap, is not coplanar, or is
+ * degenerate, and the full test decides. The same axes, the same projection and the
+ * same tolerance as `coplanarOverlap2D`.
+ */
+function coplanarApart(c: Float64Array, i: number, j: number): boolean {
+  const l1 = normalOf(c, i, planeA);
+  const l2 = normalOf(c, j, planeB);
+  if (l1 < 1e-14 || l2 < 1e-14) return false;
+  if (!onPlane(c, i, j, planeA, l1) || !onPlane(c, j, i, planeB, l2)) return false;
+
+  // project out the dominant axis of the first normal
+  const ax = Math.abs(planeA[0]);
+  const ay = Math.abs(planeA[1]);
+  const az = Math.abs(planeA[2]);
+  const drop = ax >= ay && ax >= az ? 0 : ay >= az ? 1 : 2;
+  const first = drop === 0 ? 1 : 0;
+  const second = drop === 2 ? 1 : 2;
+  for (let k = 0; k < 3; k++) {
+    outlineP[k * 2] = c[i * 9 + k * 3 + first];
+    outlineP[k * 2 + 1] = c[i * 9 + k * 3 + second];
+    outlineQ[k * 2] = c[j * 9 + k * 3 + first];
+    outlineQ[k * 2 + 1] = c[j * 9 + k * 3 + second];
+  }
+  const eps = 1e-9;
+  for (let side = 0; side < 2; side++) {
+    const poly = side === 0 ? outlineP : outlineQ;
+    for (let k = 0; k < 3; k++) {
+      const n = (k + 1) % 3;
+      const axisX = poly[k * 2 + 1] - poly[n * 2 + 1];
+      const axisY = poly[n * 2] - poly[k * 2];
+      const l = Math.hypot(axisX, axisY);
+      if (l < 1e-12) continue;
+      const ux = axisX / l;
+      const uy = axisY / l;
+      let min1 = Infinity, max1 = -Infinity, min2 = Infinity, max2 = -Infinity;
+      for (let v = 0; v < 3; v++) {
+        const d1 = outlineP[v * 2] * ux + outlineP[v * 2 + 1] * uy;
+        if (d1 < min1) min1 = d1;
+        if (d1 > max1) max1 = d1;
+        const d2 = outlineQ[v * 2] * ux + outlineQ[v * 2 + 1] * uy;
+        if (d2 < min2) min2 = d2;
+        if (d2 > max2) max2 = d2;
+      }
+      if (max1 <= min2 + eps || max2 <= min1 + eps) return true;
+    }
+  }
+  return false;
+}
+
 function sharesVertex(idx: Uint32Array, i: number, j: number): boolean {
   for (let a = 0; a < 3; a++) {
     for (let b = 0; b < 3; b++) if (idx[i * 3 + a] === idx[j * 3 + b]) return true;
@@ -138,17 +410,7 @@ function trianglesIntersect(c: Float64Array, i: number, j: number): boolean {
   if (l1 < 1e-14 || l2 < 1e-14) return false; // degenerate triangle
 
   const eps = 1e-9;
-  /**
-   * Positions are float32 millimetres and the kernel welds the result at
-   * 1e-3 mm (WELD_TOLERANCE in kernel.ts). A vertex within 30 µm of the other
-   * triangle's plane (the scale below which no printer resolves a surface, and of
-   * the boolean's own rounding where several cutters meet) is part of the surface,
-   * not a crossing. Such pairs are classified as coplanar and go through the 2-D
-   * overlap test below instead of the 3-D SAT, which cannot tell a contact
-   * from a crossing. This is a classification scale, not a blanket
-   * intersection tolerance: a real crossing has vertices well on both sides.
-   */
-  const CONTACT_EPS = 1e-3;
+  // Corners within CONTACT_EPS of the other plane make a pair coplanar (see there).
   const sd = [D, E, F].map((v) => dot3(subV(v, A), n1) / l1);
   const st = [A, B, C].map((v) => dot3(subV(v, D), n2) / l2);
   const coplanar =
