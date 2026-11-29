@@ -5,13 +5,20 @@ import {
   type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
 } from 'react';
+import { MathUtils } from 'three';
 import type { MeshData } from '../engine/types';
 import { useApp } from '../state/store';
 import { useStlImport } from './import';
+import { SupersededError, type CreasedShading } from './meshClient';
+import { CREASE_ANGLE_DEGREES, DENSE_TRIANGLES } from './meshView';
+import { shadingWorker } from './meshWorkers';
 import { useEdgeSelection } from './useEdgeSelection';
 import { clearActiveViewport, setActiveViewport } from './registry';
 import { SceneController } from './scene';
 import '../app/app.css';
+
+/** Meshes above this many triangles have their normals made by a worker (see the mesh swap below). */
+const ASYNC_SHADING_TRIANGLES = 20_000;
 
 /**
  * Full-window viewport. Owns the renderer, the model, the edge overlay and the
@@ -81,8 +88,11 @@ export function Viewport() {
     };
   }, []);
 
-  // Swap the shaded mesh. The build (creased normals) is synchronous, so yield
-  // one frame first to let the loading card paint.
+  // Swap the shaded mesh. A mesh of more than a few thousand triangles has its
+  // creased normals worked out by a worker, so a preview of a large part no longer
+  // stops the page for as long as that takes (the previous mesh stays on screen until
+  // the new one is ready); a small one, and flat shading, build on the spot after
+  // yielding one frame so the loading card can paint.
   useEffect(() => {
     const controller = controllerRef.current;
     if (!controller) return;
@@ -99,9 +109,7 @@ export function Viewport() {
     if (isBaseMesh) setBuilding(true);
 
     let cancelled = false;
-    // setTimeout, not rAF: a background tab never fires animation frames, and the
-    // model would sit on "Preparing model" until the tab is focused again.
-    const handle = window.setTimeout(() => {
+    const show = (shading: CreasedShading | null) => {
       if (cancelled) return;
       const current = controllerRef.current;
       if (!current) {
@@ -115,6 +123,7 @@ export function Viewport() {
           isBaseMesh ? meta?.bbox : undefined,
           smoothing === 'flat',
           isBaseMesh ? null : previewBevelFaces,
+          shading,
         );
         if (isBaseMesh && baseMesh && fittedMesh.current !== baseMesh) {
           fittedMesh.current = baseMesh;
@@ -123,8 +132,24 @@ export function Viewport() {
       } finally {
         setBuilding(false);
       }
-    }, 0);
+    };
 
+    const triangles = mesh.indices.length / 3;
+    if (smoothing !== 'flat' && triangles > ASYNC_SHADING_TRIANGLES && triangles <= DENSE_TRIANGLES) {
+      shadingWorker()
+        .shade(mesh, MathUtils.degToRad(CREASE_ANGLE_DEGREES))
+        .then(show, (error: unknown) => {
+          // a replaced request belongs to a newer effect; anything else falls back to building here
+          if (!(error instanceof SupersededError)) show(null);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // setTimeout, not rAF: a background tab never fires animation frames, and the
+    // model would sit on "Preparing model" until the tab is focused again.
+    const handle = window.setTimeout(() => show(null), 0);
     return () => {
       cancelled = true;
       clearTimeout(handle);

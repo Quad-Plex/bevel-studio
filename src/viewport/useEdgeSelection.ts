@@ -1,6 +1,7 @@
 import {
   useEffect,
   useRef,
+  useState,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
@@ -9,6 +10,7 @@ import { useApp } from '../state/store';
 import { brushableEdges, edgesInBrush } from './brush';
 import type { HoverMode } from './edgeView';
 import { getActiveViewport, subscribeActiveViewport } from './registry';
+import { bvhWorker } from './meshWorkers';
 import { SurfaceIndex } from './surface';
 
 /**
@@ -35,7 +37,8 @@ export function useEdgeSelection(
   stageRef: React.RefObject<HTMLDivElement | null>,
   ringRef: React.RefObject<HTMLDivElement | null>,
 ) {
-  const surface = useRef(new SurfaceIndex());
+  const [surfaceIndex] = useState(() => new SurfaceIndex(bvhWorker()));
+  const surface = useRef(surfaceIndex);
   const brushable = useRef<Uint32Array>(new Uint32Array(0));
   const hits = useRef<number[]>([]);
   const pointer = useRef<{ x: number; y: number; alt: boolean; over: boolean }>({
@@ -59,7 +62,11 @@ export function useEdgeSelection(
   const brushing = useApp((state) => state.tool === 'select' && !state.navHeld);
 
   useEffect(() => {
+    // a large part's tree arrives from a worker a moment after the mesh is set
+    surface.current.onReady = () => scheduleHover();
     surface.current.setMesh(mesh);
+    // scheduleHover only reads refs
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mesh]);
 
   useEffect(() => {
@@ -176,7 +183,7 @@ export function useEdgeSelection(
     out.length = 0;
     const controller = getActiveViewport();
     const table = useApp.getState().edges;
-    if (!controller || !table || brushable.current.length === 0) return out;
+    if (!controller || !table || brushable.current.length === 0 || !surface.current.usable) return out;
     const canvas = controller.renderer.domElement;
     const rect = canvas.getBoundingClientRect();
     const width = rect.width || canvas.clientWidth || 1;
@@ -207,7 +214,7 @@ export function useEdgeSelection(
   const ray = new Ray();
   function overModel(clientX: number, clientY: number): boolean {
     const controller = getActiveViewport();
-    if (!controller || !surface.current.ready) return false;
+    if (!controller || !surface.current.usable) return false;
     controller.screenToRay(clientX, clientY, ray);
     return surface.current.pick(ray) !== null;
   }

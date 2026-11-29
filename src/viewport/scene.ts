@@ -26,6 +26,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import type { Bounds, EdgeTable, MeshData } from '../engine/types';
 import { EdgeView } from './edgeView';
+import type { CreasedShading } from './meshClient';
 import { MeshView } from './meshView';
 import { readColorToken } from './theme';
 
@@ -239,17 +240,19 @@ export class SceneController {
    * from the positions. Geometry is never recentred or rescaled.
    *
    * `bevelFaces` is a 0/1 mask per triangle; 1 tints that face as the bevel
-   * band. The mask is ignored when it does not match the mesh.
+   * band. The mask is ignored when it does not match the mesh. `shading` is the
+   * creased normals when a worker has made them already.
    */
   setMesh(
     mesh: MeshData | null,
     bounds?: Bounds,
     flat = false,
     bevelFaces?: Uint8Array | null,
+    shading?: CreasedShading | null,
   ): void {
     if (this.disposed) return;
 
-    const computed = this.meshView.setMesh(mesh, { flat, bevelFaces });
+    const computed = this.meshView.setMesh(mesh, { flat, bevelFaces, shading });
     this.bounds = mesh ? (bounds ? boxFromBounds(bounds) : computed) : null;
 
     if (this.bounds) {
