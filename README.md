@@ -94,7 +94,7 @@ desktop build wraps the same web app in a Tauri shell.
 |---|---|
 | Node | 26 or newer (`.nvmrc`) |
 | npm | 11 or newer |
-| Desktop build only | Rust stable, MSVC toolchain, Visual Studio Build Tools (C++), WebView2 |
+| Desktop build only | Rust stable. Linux: the Tauri WebKitGTK development packages. Windows: MSVC toolchain, Visual Studio Build Tools (C++), WebView2. Cross-building the Windows exe from Linux needs `cargo-xwin`, the `x86_64-pc-windows-msvc` target, and Clang/LLVM/LLD. |
 
 ## Quick start
 
@@ -106,12 +106,34 @@ npm run dev        # http://localhost:5183
 Build the static app with `npm run build` (output in `dist/`). Serve `dist/`
 from the origin root; asset URLs are absolute.
 
-### Desktop build
+### Desktop builds (portable)
+
+There is no installer build. The desktop artifacts are single executables:
 
 ```bash
-npm run tauri dev     # shell against the dev server
-npm run tauri build   # NSIS installer in src-tauri/target/release/bundle/nsis/
+npm run tauri -- dev     # shell against the dev server
+npm run desktop:linux    # portable AppImage in dist-desktop/
+npm run desktop:windows  # portable .exe in dist-desktop/ (cross-built on Linux)
+npm run desktop:all      # both, on a Linux host
 ```
+
+The Windows exe runs without installation; it needs the WebView2 runtime, which
+ships with Windows 10 and 11, but not the VC++ redistributable. It is unsigned,
+so SmartScreen may ask for confirmation on first launch. The Linux AppImage
+bundles its libraries; mark it executable and run it, or use
+`--appimage-extract-and-run` where FUSE is not available. Cross-building the
+Windows exe on Linux uses `cargo-xwin` plus Clang/LLVM/LLD.
+
+The manual `Release desktop` workflow (`.github/workflows/release.yml`) creates
+a draft release, builds both artifacts on native runners, uploads them directly
+to that release, and publishes it unless `draft: true`. It uses no Actions
+artifact or cache uploads. It is reusable via `workflow_call` (same repository;
+the calling job must grant `permissions: contents: write`) and takes the
+version, release title, notes, prerelease and draft flags as inputs. Dispatch
+it from `main` after workflow changes are merged. The version must match the
+manifests; bump it with `npm run version:set -- 0.9.0`. The release workflow
+builds the AppImage on Ubuntu 22.04 for a wider glibc baseline; a local build on
+a newer distribution may require a newer glibc.
 
 ## Commands
 
@@ -125,7 +147,12 @@ npm run tauri build   # NSIS installer in src-tauri/target/release/bundle/nsis/
 | `npm run acceptance` | Reference bevel gate, exits non-zero on drift |
 | `npm run stress` | Random selections, widths and profiles over ~35 shapes; lists every invalid result |
 | `npm run bench` | 1.08 M-triangle import and bevel benchmark |
-| `npm run tauri <cmd>` | Tauri CLI |
+| `npm run desktop:linux` | Portable Linux AppImage in `dist-desktop/` |
+| `npm run desktop:windows` | Portable Windows `.exe` in `dist-desktop/` |
+| `npm run desktop:all` | Both portable artifacts (Linux host) |
+| `npm run version:set -- <version>` | Sync package, Cargo and Tauri versions |
+| `npm run version:check -- <version>` | Verify those versions agree |
+| `npm run tauri -- <cmd>` | Tauri CLI |
 
 ### Visual and browser checks
 
@@ -150,7 +177,7 @@ in Blender:
 |---|---|---|---|
 | source (after repair) | 126 | 12 871.35 | 47.88 × 62.15 × 35.00 |
 | hand-made reference | 654 | 12 788.47 | 47.88 × 61.87 × 35.00 |
-| **all convex edges** | 2 138 | **12 828.16** (+0.31 %) | **47.88 × 61.96 × 35.00** |
+| **all convex edges** | 1 382 | **12 828.21** (+0.31 %) | **47.88 × 61.92 × 35.00** |
 
 At a 0.5 mm width every edge keeps the full width; the tool lands within
 0.4 % of the hand-made reference volume and 0.1 mm on the bounding box. The
@@ -167,8 +194,8 @@ src/
   ui/        glass component kit, gallery at /?gallery=1
   state/     zustand store, engine client, live preview, export
   app/       shell layout and global shortcuts
-src-tauri/   Tauri v2 shell, NSIS packaging
-tools/       acceptance, stress, benchmark and browser checks
+src-tauri/   Tauri v2 shell, portable desktop packaging
+tools/       acceptance, stress, benchmark, browser checks and desktop staging
 ```
 
 The engine has no DOM, React or three.js imports, so it runs unchanged in the

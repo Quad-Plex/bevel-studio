@@ -1,5 +1,6 @@
 node_modules/
 dist/
+dist-desktop/
 .verify-*/
 src-tauri/target/
 src-tauri/target-*/

@@ -6,8 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-11-29
+
 ### Changed
 
+- Desktop builds are now portable: `npm run desktop:linux` produces a single
+  AppImage, `npm run desktop:windows` a standalone `.exe`, and
+  `npm run desktop:all` both. The NSIS installer target is gone. Windows
+  cross-builds run on Linux through `cargo-xwin`. Releases are cut with the
+  reusable `Release desktop` workflow, which uploads the executables straight
+  to the release as it builds and publishes it unless a draft is requested,
+  without using Actions artifact or cache storage.
+- Version metadata is kept in sync by `npm run version:set -- <version>` and
+  checked in CI with `npm run version:check`.
 - Redesigned interface. The inspector is now a docked column instead of a
   floating panel, so the canvas resizes beside it and the model is framed in
   the part you can see; Export is pinned at the bottom and can no longer be
@@ -470,4 +481,5 @@ First working release.
 - Pointer picking on million-triangle meshes is linear and slow.
 - Concave edges are rejected by design.
 
+[0.9.0]: https://github.com/Quad-Plex/bevel-studio/releases/tag/v0.9.0
 [0.1.0]: https://github.com/Quad-Plex/bevel-studio/releases/tag/v0.1.0

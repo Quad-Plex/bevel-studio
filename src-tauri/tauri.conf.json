@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Bevel Studio",
-  "version": "0.1.0",
+  "version": "0.9.0",
   "identifier": "com.bevelstudio.desktop",
   "build": {
     "frontendDist": "../dist",
@@ -29,7 +29,14 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": [
+      "appimage"
+    ],
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    },
     "publisher": "Bevel Studio",
     "copyright": "© 2026 Bevel Studio contributors",
     "category": "GraphicsAndDesign",

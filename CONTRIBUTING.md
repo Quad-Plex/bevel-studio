@@ -6,8 +6,10 @@ and what a change needs before it is merged.
 ## Setup
 
 Requirements are Node 26+ and npm 11+. The desktop build additionally needs
-Rust stable with the MSVC toolchain, Visual Studio Build Tools (C++ workload)
-and the WebView2 runtime.
+Rust stable. Linux needs the WebKitGTK 4.1 development packages; Windows needs
+the MSVC toolchain, Visual Studio Build Tools (C++ workload) and the WebView2
+runtime. Cross-building the Windows exe from Linux uses `cargo-xwin`, the
+`x86_64-pc-windows-msvc` target, and Clang/LLVM/LLD.
 
 ```bash
 npm ci
@@ -29,7 +31,7 @@ is the run to compare; it prints the failing cases so they can be replayed).
 | `src/panels/` | Inspector, toolbar, hint bar, shortcuts dialog |
 | `src/ui/` | Shared controls (glass component kit) |
 | `src/state/` | zustand store, engine client, live preview, export |
-| `src-tauri/` | Desktop shell and packaging |
+| `src-tauri/` | Desktop shell and portable packaging |
 | `tools/` | Acceptance, benchmark and browser checks |
 | `public/fixtures/` | Reference models used by the app and acceptance |
 
@@ -71,6 +73,11 @@ is the run to compare; it prints the failing cases so they can be replayed).
   say whether `npm run acceptance` passed.
 - Update `README.md` or `docs/ARCHITECTURE.md` when behaviour or contracts
   change. Release-visible changes also get a `CHANGELOG.md` entry.
+- Bump all manifests with `npm run version:set -- <version>`; do not edit the
+  version fields by hand. Releases are cut with the manual `Release desktop`
+  workflow, which uploads assets directly to GitHub without Actions artifacts
+  or caches. Reuse it via `workflow_call` only within this repository and grant
+  the calling job `permissions: contents: write`.
 
 ## Reporting bugs
 

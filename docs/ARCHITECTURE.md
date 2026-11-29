@@ -185,4 +185,6 @@ watertight, crosses itself or has inverted faces, with the case to replay.
 
 Vite builds `dist/` with `base: /`; serve it from the origin root. Tauri wraps
 the same output, with a strict CSP that allows the module worker, the WASM
-module and blob downloads. The Windows installer is built by NSIS.
+module and blob downloads. Desktop builds are portable: an AppImage on Linux
+and a bare `.exe` on Windows, produced by `npm run desktop:*` and published by
+`.github/workflows/release.yml`.
