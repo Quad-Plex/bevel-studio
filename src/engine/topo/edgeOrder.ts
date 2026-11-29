@@ -11,6 +11,8 @@
  * four million triangles. Larger meshes are rejected explicitly rather than
  * silently colliding.
  */
+import { EdgeIndex } from './edgeIndex';
+
 export const VERTEX_LIMIT = 2 ** 21;
 
 export function edgeKey(a: number, b: number): number {
@@ -38,18 +40,12 @@ export function orderEdges(indices: Uint32Array, vertexCount: number): EdgeOrder
     );
   }
 
-  const map = new Map<number, number>();
-  const keys: number[] = [];
+  const index = new EdgeIndex(indices.length);
 
   const add = (u: number, v: number) => {
     // Degenerate triangles contribute a self-edge; skip it so this enumeration
     // matches the topology pass exactly.
-    if (u === v) return;
-    const k = u < v ? u * VERTEX_LIMIT + v : v * VERTEX_LIMIT + u;
-    if (!map.has(k)) {
-      map.set(k, keys.length);
-      keys.push(k);
-    }
+    if (u !== v) index.add(u, v);
   };
 
   for (let i = 0; i < indices.length; i += 3) {
@@ -61,5 +57,8 @@ export function orderEdges(indices: Uint32Array, vertexCount: number): EdgeOrder
     add(c, a);
   }
 
-  return { keys: Float64Array.from(keys), count: keys.length };
+  const vertices = index.vertices();
+  const keys = new Float64Array(index.count);
+  for (let e = 0; e < index.count; e++) keys[e] = vertices[e * 2] * VERTEX_LIMIT + vertices[e * 2 + 1];
+  return { keys, count: index.count };
 }

@@ -147,10 +147,13 @@ export class MeshView {
     // shading (computed in the shader) looks the same and keeps import snappy.
     // The user can also force flat shading from the inspector.
     const dense = mesh.indices.length / 3 > 300_000 || options.flat === true;
-    this.material.flatShading = dense;
-    this.material.needsUpdate = true;
-    this.bevelMaterial.flatShading = dense;
-    this.bevelMaterial.needsUpdate = true;
+    // Flagging a material for an update makes the renderer re-derive its shader
+    // key; do that only when the shading mode really changed, not on every preview.
+    for (const material of [this.material, this.bevelMaterial]) {
+      if (material.flatShading === dense) continue;
+      material.flatShading = dense;
+      material.needsUpdate = true;
+    }
 
     let geometry: BufferGeometry;
     if (dense) {

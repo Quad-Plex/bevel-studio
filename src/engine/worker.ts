@@ -1,15 +1,17 @@
 /// <reference lib="webworker" />
 import { parseStl } from './io/stl';
 import { analyzeParsedStl } from './analyze';
-import { bevelMesh, initKernel, meshToStl } from './bevel/kernel';
+import { bevelMesh, initKernel, meshToStl, releaseMesh, type BevelKernelResult } from './bevel/kernel';
+import { exportBlocker } from './exportGate';
 import { edgeTableToBuffers, type WorkerRequest, type WorkerResponse } from './protocol';
-import type { BevelParams, EdgeTable, MeshData } from './types';
+import { LastResult } from './resultCache';
+import type { MeshData } from './types';
 
 /**
- * Geometry worker. Owns the only copy of the repaired source mesh and the
- * canonical edge table for the session; the main thread only holds render
- * copies. Every response copies buffers before transferring them so the
- * worker never detaches its own data.
+ * Geometry worker. Owns the only copy of the repaired source mesh for the
+ * session (the edge table is built once on import and handed to the main thread);
+ * the main thread only holds render copies. Every response copies buffers before
+ * transferring them so the worker never detaches its own data.
  *
  * Messages are serialized through `chain`: `bevelMesh` is synchronous, so two
  * handlers must never interleave at an `await` (an import would otherwise
@@ -17,11 +19,12 @@ import type { BevelParams, EdgeTable, MeshData } from './types';
  */
 
 let source: MeshData | null = null;
-let edgeTable: EdgeTable | null = null;
 let sourceName = 'model';
 let kernelReady: Promise<void> | null = null;
 let docEpoch = 0;
 let chain: Promise<void> = Promise.resolve();
+/** The newest bevel, so an export of what the preview showed does not recompute it. */
+const lastBevel = new LastResult<BevelKernelResult>();
 
 const scope = self as unknown as DedicatedWorkerGlobalScope;
 
@@ -64,8 +67,11 @@ async function importMesh(request: Extract<WorkerRequest, { type: 'import' }>): 
   progress('Repairing mesh and building edges', 0.3);
 
   const analyzed = analyzeParsedStl(parsed, request.name);
+  // The open document is only replaced once the new one is ready, and its WASM
+  // solids are released now: the garbage collector cannot see that heap fill up.
+  releaseMesh(source);
+  lastBevel.clear();
   source = analyzed.mesh;
-  edgeTable = analyzed.edges;
   sourceName = request.name.replace(/\.stl$/i, '');
   docEpoch += 1;
 
@@ -103,7 +109,7 @@ async function preview(request: Extract<WorkerRequest, { type: 'preview' }>): Pr
   }
 
   progress('Building bevel', 0.4);
-  const result = bevelMesh(source, request.edges, request.params);
+  const result = bevel(source, request);
 
   const { mesh, bevelFaces, ...payload } = result;
   const positions = mesh.positions.slice();
@@ -138,12 +144,30 @@ async function exportStl(request: Extract<WorkerRequest, { type: 'export' }>): P
   }
 
   progress('Applying bevel', 0.3);
-  const params: BevelParams = request.params;
-  const result = bevelMesh(source, request.edges, params);
+  const result = bevel(source, request);
+  // The last word on the export gate: the main thread checks the preview it has,
+  // which may be a step behind the parameters this job carries.
+  const blocked = exportBlocker(result.manifold && result.meta.watertight, result.selfIntersections ?? 0);
+  if (blocked) {
+    post({ id: request.id, type: 'error', message: blocked });
+    return;
+  }
   progress('Writing STL', 0.85);
 
   const bytes = meshToStl(result.mesh);
   post({ id: request.id, type: 'exported', bytes, name: `${sourceName}-beveled.stl` }, [bytes]);
+}
+
+/** Bevel the open document for a preview or export job, or hand back the last result when it is the same job. */
+function bevel(
+  mesh: MeshData,
+  request: Extract<WorkerRequest, { type: 'preview' | 'export' }>,
+): BevelKernelResult {
+  const cached = lastBevel.get(request.epoch, request.edges, request.params);
+  if (cached) return cached;
+  const result = bevelMesh(mesh, request.edges, request.params);
+  lastBevel.set(request.epoch, request.edges, request.params, result);
+  return result;
 }
 
 function ensureKernel(): Promise<void> {

@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import { Button, IconButton, Segmented, Slider, Toggle, Tooltip } from '../ui';
 import { CheckIcon, DownloadIcon, FileIcon, FolderOpenIcon, WarningIcon } from '../ui/icons';
 import { formatDelta, formatNumber } from '../ui/format';
+import { exportBlocker } from '../engine/exportGate';
 import type { MeshWarning, RepairRecord } from '../engine/types';
 import { BRUSH_MAX, BRUSH_MIN, countCandidates, countSelected, useApp } from '../state/store';
 import { exportModel } from '../state/export';
@@ -57,14 +58,12 @@ export function Inspector() {
   const delta = showResult && meta.volume > 0 ? (shown.volume - meta.volume) / meta.volume : 0;
   const [sx, sy, sz] = meta.bbox.size;
 
+  // What would be written is the bevel, whichever of the two the viewport shows:
+  // the Original view must not make a result that cannot be exported look fine.
   const blocked =
     count === 0
       ? 'Select at least one edge to export a bevel.'
-      : !shown.watertight
-        ? 'The result is not watertight, so it cannot be exported.'
-        : crossings > 0
-          ? 'The result crosses itself. Deselect the tight corner edges or reduce the width.'
-          : null;
+      : exportBlocker((preview?.meta ?? meta).watertight, crossings);
 
   return (
     <aside className="inspector" aria-label="Bevel inspector">

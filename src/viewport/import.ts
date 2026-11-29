@@ -22,8 +22,8 @@ export interface StlImport {
 
 /**
  * File loading for the viewport. Sets the store's `importing` phase, yields one
- * paint so the loading card is visible, then parses on the UI thread. Parsing
- * moves to the worker with the engine workstream; the viewport contract stays.
+ * paint so the loading card is visible, then hands the bytes to the geometry
+ * worker, which parses, repairs and analyses them off the UI thread.
  */
 export function useStlImport(): StlImport {
   const inputRef = useRef<HTMLInputElement | null>(null);

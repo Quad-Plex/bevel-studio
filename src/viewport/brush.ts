@@ -55,11 +55,21 @@ export interface BrushQuery {
  * Edges whose projected segment passes within `radius` pixels of the stroke
  * and whose closest point to it is visible. Results are sorted by screen
  * distance, nearest first.
+ *
+ * This runs on every pointer move over every feature edge of the part, so the
+ * per-edge work allocates nothing: points are projected into scratch arrays, and an
+ * edge whose screen box is clear of the stroke's box (grown by the radius) is
+ * dropped before any distance is worked out.
  */
 export function edgesInBrush(query: BrushQuery, out: number[]): number[] {
   out.length = 0;
   const { table, ids, camera, width, height, x0, y0, x1, y1, radius } = query;
   const found: { id: number; d: number }[] = [];
+
+  const loX = Math.min(x0, x1) - radius;
+  const hiX = Math.max(x0, x1) + radius;
+  const loY = Math.min(y0, y1) - radius;
+  const hiY = Math.max(y0, y1) + radius;
 
   for (let i = 0; i < ids.length; i++) {
     const id = ids[i];
@@ -70,19 +80,25 @@ export function edgesInBrush(query: BrushQuery, out: number[]): number[] {
     // Clip the segment against the near plane before projecting, so an edge
     // that runs past the camera still projects sensibly.
     if (!clipToNear(camera, a, b)) continue;
-    const pa = project(camera, a, width, height);
-    const pb = project(camera, b, width, height);
-    if (!pa || !pb) continue;
+    if (!project(camera, a, width, height, screenA)) continue;
+    if (!project(camera, b, width, height, screenB)) continue;
 
-    const hit = closestBetweenSegments(pa[0], pa[1], pb[0], pb[1], x0, y0, x1, y1);
-    if (hit.distance > radius) continue;
+    // No point of the edge can be within the radius of the stroke when its box
+    // does not meet the stroke's box grown by that radius.
+    if (screenA[0] < loX && screenB[0] < loX) continue;
+    if (screenA[0] > hiX && screenB[0] > hiX) continue;
+    if (screenA[1] < loY && screenB[1] < loY) continue;
+    if (screenA[1] > hiY && screenB[1] > hiY) continue;
+
+    closest(screenA[0], screenA[1], screenB[0], screenB[1], x0, y0, x1, y1);
+    if (nearest.distance > radius) continue;
 
     // The screen parameter along the projected edge is not the world one
     // under perspective; interpolate in clip space via the homogeneous w.
-    const s = perspectiveParameter(hit.s, pa[2], pb[2]);
+    const s = perspectiveParameter(nearest.s, screenA[2], screenB[2]);
     point.lerpVectors(a, b, s);
     if (!query.visible(point)) continue;
-    found.push({ id, d: hit.distance });
+    found.push({ id, d: nearest.distance });
   }
 
   found.sort((p, q) => p.d - q.d || p.id - q.id);
@@ -91,6 +107,8 @@ export function edgesInBrush(query: BrushQuery, out: number[]): number[] {
 }
 
 const view = new Vector3();
+const screenA = new Float64Array(3);
+const screenB = new Float64Array(3);
 
 /** Moves a or b onto the near plane when the segment crosses it; false when wholly behind. */
 function clipToNear(camera: PerspectiveCamera, pa: Vector3, pb: Vector3): boolean {
@@ -105,13 +123,16 @@ function clipToNear(camera: PerspectiveCamera, pa: Vector3, pb: Vector3): boolea
 
 const clip = new Vector3();
 
-/** [x, y, w] in canvas pixels, w = view depth; null when not projectable. */
-function project(camera: PerspectiveCamera, p: Vector3, width: number, height: number): [number, number, number] | null {
+/** Writes [x, y, w] in canvas pixels, w = view depth, to `out`; false when not projectable. */
+function project(camera: PerspectiveCamera, p: Vector3, width: number, height: number, out: Float64Array): boolean {
   const depth = -view.copy(p).applyMatrix4(camera.matrixWorldInverse).z;
-  if (!(depth > 0)) return null;
+  if (!(depth > 0)) return false;
   clip.copy(p).project(camera);
-  if (!Number.isFinite(clip.x) || !Number.isFinite(clip.y)) return null;
-  return [(clip.x * 0.5 + 0.5) * width, (-clip.y * 0.5 + 0.5) * height, depth];
+  if (!Number.isFinite(clip.x) || !Number.isFinite(clip.y)) return false;
+  out[0] = (clip.x * 0.5 + 0.5) * width;
+  out[1] = (-clip.y * 0.5 + 0.5) * height;
+  out[2] = depth;
+  return true;
 }
 
 /** World parameter for a screen parameter `s` on a segment with end depths wa, wb. */
@@ -135,6 +156,23 @@ export function closestBetweenSegments(
   dx: number,
   dy: number,
 ): { distance: number; s: number } {
+  closest(ax, ay, bx, by, cx, cy, dx, dy);
+  return { distance: nearest.distance, s: nearest.s };
+}
+
+/** What `closest` found; read before the next call. */
+const nearest = { distance: 0, s: 0 };
+
+function closest(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number,
+): void {
   const ux = bx - ax;
   const uy = by - ay;
   const vx = dx - cx;
@@ -145,29 +183,31 @@ export function closestBetweenSegments(
     const wy = cy - ay;
     const s = (wx * vy - wy * vx) / den;
     const t = (wx * uy - wy * ux) / den;
-    if (s >= 0 && s <= 1 && t >= 0 && t <= 1) return { distance: 0, s };
+    if (s >= 0 && s <= 1 && t >= 0 && t <= 1) {
+      nearest.distance = 0;
+      nearest.s = s;
+      return;
+    }
   }
-  let best = { distance: Infinity, s: 0 };
-  const consider = (distance: number, s: number) => {
-    if (distance < best.distance) best = { distance, s };
-  };
+  nearest.distance = Infinity;
+  nearest.s = 0;
   // endpoints of Q against P
-  for (const [px, py] of [
-    [cx, cy],
-    [dx, dy],
-  ]) {
-    const s = projectParam(px, py, ax, ay, ux, uy);
-    consider(Math.hypot(ax + ux * s - px, ay + uy * s - py), s);
-  }
+  let s = projectParam(cx, cy, ax, ay, ux, uy);
+  consider(Math.hypot(ax + ux * s - cx, ay + uy * s - cy), s);
+  s = projectParam(dx, dy, ax, ay, ux, uy);
+  consider(Math.hypot(ax + ux * s - dx, ay + uy * s - dy), s);
   // endpoints of P against Q
-  for (const [px, py, s] of [
-    [ax, ay, 0],
-    [bx, by, 1],
-  ]) {
-    const t = projectParam(px, py, cx, cy, vx, vy);
-    consider(Math.hypot(cx + vx * t - px, cy + vy * t - py), s);
+  let t = projectParam(ax, ay, cx, cy, vx, vy);
+  consider(Math.hypot(cx + vx * t - ax, cy + vy * t - ay), 0);
+  t = projectParam(bx, by, cx, cy, vx, vy);
+  consider(Math.hypot(cx + vx * t - bx, cy + vy * t - by), 1);
+}
+
+function consider(distance: number, s: number): void {
+  if (distance < nearest.distance) {
+    nearest.distance = distance;
+    nearest.s = s;
   }
-  return best;
 }
 
 function projectParam(px: number, py: number, ox: number, oy: number, ux: number, uy: number): number {

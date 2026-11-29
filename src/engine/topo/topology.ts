@@ -1,5 +1,6 @@
 import type { MeshData } from '../types';
-import { edgeKey, VERTEX_LIMIT } from './edgeOrder';
+import { EdgeIndex } from './edgeIndex';
+import { VERTEX_LIMIT } from './edgeOrder';
 
 /**
  * Half-edge-ish topology built once per mesh. Edge ids follow the frozen
@@ -43,8 +44,7 @@ export function buildTopology(mesh: MeshData): MeshTopology {
     );
   }
 
-  const edgeMap = new Map<number, number>();
-  const edgeVList: number[] = [];
+  const index = new EdgeIndex(indices.length);
   const halfEdgeEdge = new Uint32Array(indices.length);
 
   for (let t = 0; t < triCount; t++) {
@@ -57,19 +57,12 @@ export function buildTopology(mesh: MeshData): MeshTopology {
         halfEdgeEdge[he] = 0xffffffff;
         continue;
       }
-      const key = edgeKey(a, b);
-      let e = edgeMap.get(key);
-      if (e === undefined) {
-        e = edgeVList.length >> 1;
-        edgeMap.set(key, e);
-        edgeVList.push(a < b ? a : b, a < b ? b : a);
-      }
-      halfEdgeEdge[he] = e;
+      halfEdgeEdge[he] = index.add(a, b);
     }
   }
 
-  const edgeCount = edgeVList.length >> 1;
-  const edgeV = new Uint32Array(edgeVList);
+  const edgeCount = index.count;
+  const edgeV = index.vertices();
 
   const edgeCounts = new Uint32Array(edgeCount);
   for (let i = 0; i < halfEdgeEdge.length; i++) {

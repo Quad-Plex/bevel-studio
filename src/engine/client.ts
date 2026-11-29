@@ -1,4 +1,4 @@
-import type { AnalysisResult, BevelParams, BevelResult, EdgeTable, MeshData } from './types';
+import type { AnalysisResult, BevelParams, MeshData } from './types';
 import {
   edgeTableFromBuffers,
   type EdgeBuffers,
@@ -48,7 +48,7 @@ export interface EngineClientOptions {
    */
   createWorker: () => Worker;
   onProgress?: (stage: string, value: number) => void;
-  /** Milliseconds before a request is considered dead. 1 M bevels take ~4 s. */
+  /** Milliseconds before a request is considered dead. A 1 M-triangle bevel takes tens of seconds. */
   timeoutMs?: number;
 }
 
@@ -101,6 +101,8 @@ export class EngineClient {
    * while another is running replaces the queued one instead of stacking.
    */
   preview(edges: Uint32Array, params: BevelParams): Promise<PreviewMesh> {
+    // `pump` does nothing once disposed, which would leave this promise pending for good.
+    if (this.disposed) return Promise.reject(new SupersededError());
     return new Promise<PreviewMesh>((resolve, reject) => {
       this.queued?.reject(new SupersededError());
       this.queued = { edges: edges.slice(), params, epoch: this.epoch, resolve, reject };
@@ -145,6 +147,9 @@ export class EngineClient {
   }
 
   private ensureWorker(): Worker {
+    // A disposed client must stay down: respawning here would leave a worker
+    // running (and holding a model) that nothing owns or will ever terminate.
+    if (this.disposed) throw new SupersededError();
     if (!this.worker) this.worker = this.spawn();
     return this.worker;
   }

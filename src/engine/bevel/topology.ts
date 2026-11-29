@@ -10,7 +10,8 @@
  * non-manifold. `dihedral` is the angle between the two face normals in
  * degrees, 0 = coplanar.
  */
-import { edgeKey, keyA, keyB, orderEdges } from '../topo/edgeOrder';
+import { EdgeIndex } from '../topo/edgeIndex';
+import { VERTEX_LIMIT } from '../topo/edgeOrder';
 import type { MeshData } from '../types';
 
 export const EDGE_ABSENT = 0xffffffff;
@@ -45,17 +46,24 @@ export function buildTopology(mesh: MeshData): MeshTopology {
   const { positions: p, indices: idx } = mesh;
   const vertexCount = p.length / 3;
   const triCount = idx.length / 3;
-  const order = orderEdges(idx, vertexCount);
-  const count = order.count;
-
-  const idOf = new Map<number, number>();
-  for (let e = 0; e < count; e++) idOf.set(order.keys[e], e);
-
-  const v = new Uint32Array(count * 2);
-  for (let e = 0; e < count; e++) {
-    v[e * 2] = keyA(order.keys[e]);
-    v[e * 2 + 1] = keyB(order.keys[e]);
+  if (vertexCount > VERTEX_LIMIT) {
+    throw new Error(
+      `Mesh has ${vertexCount} vertices; the edge-id packing supports ${VERTEX_LIMIT}.`,
+    );
   }
+
+  // The canonical enumeration (see edgeOrder.ts): first encounter, triangle by triangle.
+  const index = new EdgeIndex(idx.length);
+  for (let t = 0; t < triCount; t++) {
+    const a = idx[t * 3];
+    const b = idx[t * 3 + 1];
+    const c = idx[t * 3 + 2];
+    if (a !== b) index.add(a, b);
+    if (b !== c) index.add(b, c);
+    if (c !== a) index.add(c, a);
+  }
+  const count = index.count;
+  const v = index.vertices();
 
   const tris = new Uint32Array(count * 2).fill(EDGE_ABSENT);
   const faceNormals = new Float32Array(triCount * 3);
@@ -89,8 +97,8 @@ export function buildTopology(mesh: MeshData): MeshTopology {
       const a = idx[t * 3 + k];
       const b = idx[t * 3 + ((k + 1) % 3)];
       if (a === b) continue;
-      const e = idOf.get(edgeKey(a, b));
-      if (e === undefined) continue; // cannot happen; orderEdges walked the same triangles
+      const e = index.find(a, b);
+      if (e < 0) continue; // cannot happen; the enumeration walked the same triangles
       if (tris[e * 2] === EDGE_ABSENT) tris[e * 2] = t;
       else if (tris[e * 2 + 1] === EDGE_ABSENT) tris[e * 2 + 1] = t;
       else tris[e * 2 + 1] = EDGE_THIRD;

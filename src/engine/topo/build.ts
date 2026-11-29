@@ -220,18 +220,23 @@ export function computeMaxWidth(mesh: MeshData, topo: MeshTopology): Float32Arra
   let cell = Math.max(mean * 1.5, Number.isFinite(diag) ? diag * 1e-4 : 0, 1e-6);
   if (!Number.isFinite(cell) || cell <= 0) cell = 1;
 
-  // Spatial hash of midpoints: head + linked list, one bucket per occupied
-  // cell hash. Hash collisions only add candidates; they never remove any.
-  const head = new Map<number, number>();
+  // Spatial hash of midpoints: a head per bucket and a linked list through `next`.
+  // Cells that share a bucket only add candidates; they never remove any (and
+  // every candidate is a real edge at its real distance, so the nearest found is
+  // the nearest there is).
+  let tableSize = 16;
+  while (tableSize < edgeCount * 2) tableSize <<= 1;
+  const tableMask = tableSize - 1;
+  const head = new Int32Array(tableSize).fill(-1);
   const next = new Int32Array(edgeCount);
   next.fill(-1);
   for (let e = 0; e < edgeCount; e++) {
     const ix = Math.floor(mid[e * 3] / cell);
     const iy = Math.floor(mid[e * 3 + 1] / cell);
     const iz = Math.floor(mid[e * 3 + 2] / cell);
-    const h = cellHash(ix, iy, iz);
-    next[e] = head.get(h) ?? -1;
-    head.set(h, e);
+    const h = cellHash(ix, iy, iz) & tableMask;
+    next[e] = head[h];
+    head[h] = e;
   }
 
   const stamp = new Uint32Array(edgeCount);
@@ -249,8 +254,7 @@ export function computeMaxWidth(mesh: MeshData, topo: MeshTopology): Float32Arra
     mz: number,
     currentBest: number,
   ): number => {
-    const bucket = head.get(cellHash(cx, cy, cz));
-    for (let f = bucket; f !== undefined && f >= 0; f = next[f]) {
+    for (let f = head[cellHash(cx, cy, cz) & tableMask]; f >= 0; f = next[f]) {
       if (stamp[f] === queryId) continue;
       stamp[f] = queryId;
       if (f === e) continue;

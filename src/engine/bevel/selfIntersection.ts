@@ -36,18 +36,34 @@ export function countSelfIntersections(
   }
   const eps = 1e-7;
   let hits = 0;
-  for (let i = 0; i < T; i++) {
-    for (let j = i + 1; j < T; j++) {
+
+  // Sweep along x: with the triangles sorted by the low end of their box, the ones
+  // that can meet triangle `i` are those that follow it until a box starts past the
+  // end of its own. The pairs tested (and so the count) are the ones the all-pairs
+  // loop would test, in any order; at 20 000 triangles that loop was 2·10⁸ box tests
+  // for every preview.
+  const order = new Uint32Array(T);
+  for (let t = 0; t < T; t++) order[t] = t;
+  order.sort((a, b) => box[a * 6] - box[b * 6] || a - b);
+
+  for (let s = 0; s < T; s++) {
+    const i = order[s];
+    const reach = box[i * 6 + 3] + eps;
+    for (let r = s + 1; r < T; r++) {
+      const j = order[r];
+      if (box[j * 6] > reach) break;
       if (
-        box[i * 6] > box[j * 6 + 3] + eps || box[j * 6] > box[i * 6 + 3] + eps ||
         box[i * 6 + 1] > box[j * 6 + 4] + eps || box[j * 6 + 1] > box[i * 6 + 4] + eps ||
         box[i * 6 + 2] > box[j * 6 + 5] + eps || box[j * 6 + 2] > box[i * 6 + 5] + eps
       ) continue;
-      if (sharesVertex(idx, i, j)) continue;
-      if (smallerTriangleIsASpeck(c, i, j)) continue;
-      if (trianglesIntersect(c, i, j)) {
+      // test each pair the way the index order does, so the verdict never depends on the sweep
+      const lo = i < j ? i : j;
+      const hi = i < j ? j : i;
+      if (sharesVertex(idx, lo, hi)) continue;
+      if (smallerTriangleIsASpeck(c, lo, hi)) continue;
+      if (trianglesIntersect(c, lo, hi)) {
         hits++;
-        onHit?.(i, j);
+        onHit?.(lo, hi);
       }
     }
   }

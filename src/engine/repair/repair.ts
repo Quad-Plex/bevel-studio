@@ -358,6 +358,7 @@ function collapseSlivers(mesh: MeshData): {
  */
 function flipCapSlivers(mesh: MeshData): { mesh: MeshData; flipped: number } {
   const p = mesh.positions;
+  if (!hasCapSliver(mesh)) return { mesh, flipped: 0 };
   const idx = new Uint32Array(mesh.indices);
   const triCount = idx.length / 3;
   const edgeKey = (a: number, b: number) => (a < b ? a * 0x100000000 + b : b * 0x100000000 + a);
@@ -452,44 +453,110 @@ function flipCapSlivers(mesh: MeshData): { mesh: MeshData; flipped: number } {
   return flipped > 0 ? { mesh: { positions: p, indices: idx }, flipped } : { mesh, flipped: 0 };
 }
 
+/**
+ * Whether any triangle is a cap sliver (thin, with no short edge), by the same
+ * arithmetic the flip uses. Almost no part has one, and finding that out must not
+ * cost a table of every edge of a million-triangle mesh and a dozen small arrays
+ * per triangle.
+ */
+function hasCapSliver(mesh: MeshData): boolean {
+  const p = mesh.positions;
+  const idx = mesh.indices;
+  for (let t = 0; t < idx.length; t += 3) {
+    const a = idx[t] * 3;
+    const b = idx[t + 1] * 3;
+    const c = idx[t + 2] * 3;
+    const ab = Math.hypot(p[a] - p[b], p[a + 1] - p[b + 1], p[a + 2] - p[b + 2]);
+    const bc = Math.hypot(p[b] - p[c], p[b + 1] - p[c + 1], p[b + 2] - p[c + 2]);
+    const ca = Math.hypot(p[c] - p[a], p[c + 1] - p[a + 1], p[c + 2] - p[a + 2]);
+    const longest = Math.max(ab, bc, ca);
+    if (!(longest > 0)) continue;
+    if (Math.min(ab, bc, ca) < SLIVER_EDGE) continue;
+    const ux = p[b] - p[a];
+    const uy = p[b + 1] - p[a + 1];
+    const uz = p[b + 2] - p[a + 2];
+    const wx = p[c] - p[a];
+    const wy = p[c + 1] - p[a + 1];
+    const wz = p[c + 2] - p[a + 2];
+    const area2 = Math.hypot(uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx);
+    if (area2 / longest < SLIVER_ALTITUDE) return true;
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // R3 — duplicate faces
 // ---------------------------------------------------------------------------
 
-function removeDuplicateFaces(mesh: MeshData): { mesh: MeshData; removed: number } {
+export function removeDuplicateFaces(mesh: MeshData): { mesh: MeshData; removed: number } {
   const { indices } = mesh;
-  const seen = new Set<string>();
-  const keep: number[] = [];
+  const triangles = indices.length / 3;
 
-  for (let i = 0; i < indices.length; i += 3) {
-    let a = indices[i];
-    let b = indices[i + 1];
-    let c = indices[i + 2];
+  // Open-addressing table of the triangles kept so far, keyed on their sorted vertex
+  // triple (a string per triangle, and a set of a million of them, cost seconds on a
+  // large part). The first occurrence of a face wins and the order is kept.
+  let size = 16;
+  while (size < triangles * 2) size <<= 1;
+  const mask = size - 1;
+  const table = new Int32Array(size); // kept triangle id + 1
+  const sorted = new Uint32Array(triangles * 3); // each kept triangle's sorted triple
+  const keep = new Uint8Array(triangles);
+  let kept = 0;
+
+  for (let t = 0; t < triangles; t++) {
+    let a = indices[t * 3];
+    let b = indices[t * 3 + 1];
+    let c = indices[t * 3 + 2];
     // sort three ids without allocating an array per triangle
     if (a > b) {
-      const t = a;
+      const x = a;
       a = b;
-      b = t;
+      b = x;
     }
     if (b > c) {
-      const t = b;
+      const x = b;
       b = c;
-      c = t;
+      c = x;
     }
     if (a > b) {
-      const t = a;
+      const x = a;
       a = b;
-      b = t;
+      b = x;
     }
-    const key = `${a},${b},${c}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    keep.push(indices[i], indices[i + 1], indices[i + 2]);
+    let h = Math.imul(a, 0x9e3779b1) ^ Math.imul(b, 0x85ebca6b) ^ Math.imul(c, 0xc2b2ae35);
+    h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d);
+    let slot = (h ^ (h >>> 12)) & mask;
+    let duplicate = false;
+    for (;;) {
+      const entry = table[slot];
+      if (entry === 0) break;
+      const o = (entry - 1) * 3;
+      if (sorted[o] === a && sorted[o + 1] === b && sorted[o + 2] === c) {
+        duplicate = true;
+        break;
+      }
+      slot = (slot + 1) & mask;
+    }
+    if (duplicate) continue;
+    table[slot] = t + 1;
+    sorted[t * 3] = a;
+    sorted[t * 3 + 1] = b;
+    sorted[t * 3 + 2] = c;
+    keep[t] = 1;
+    kept++;
   }
 
-  const removed = (indices.length - keep.length) / 3;
+  const removed = triangles - kept;
   if (removed === 0) return { mesh, removed: 0 };
-  return { mesh: { positions: mesh.positions, indices: new Uint32Array(keep) }, removed };
+  const out = new Uint32Array(kept * 3);
+  let o = 0;
+  for (let t = 0; t < triangles; t++) {
+    if (!keep[t]) continue;
+    out[o++] = indices[t * 3];
+    out[o++] = indices[t * 3 + 1];
+    out[o++] = indices[t * 3 + 2];
+  }
+  return { mesh: { positions: mesh.positions, indices: out }, removed };
 }
 
 // ---------------------------------------------------------------------------

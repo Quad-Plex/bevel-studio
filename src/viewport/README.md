@@ -12,9 +12,9 @@ through React.
 | `scene.ts` | `SceneController`: renderer, Z-up camera, orbit controls, studio rig, shadows, render-on-demand, framing |
 | `meshView.ts` | `MeshView`: zero-copy `BufferGeometry`, 30° creased normals, bevel-band tint, wireframe overlay |
 | `edgeView.ts` | `EdgeView`: thin all-edge layer + capped fat selected-edge layer |
-| `import.ts` | `useStlImport`: file picker, drop handling, parse + `computeBasicMeta`, loading yield, errors |
+| `import.ts` | `useStlImport`: file picker, drop handling, hands the bytes to the geometry worker, loading yield, errors |
 | `useEdgeSelection.ts` | Brush selection: hover ring, add / remove strokes, `[` `]`, `A`, undo and redo. Owns the pointer only while the select tool is active and Space is not held |
-| `brush.ts`, `surface.ts`, `picking.ts` | Which edges a ring covers, BVH occlusion test, ray picking |
+| `brush.ts`, `surface.ts` | Which edges a ring covers (allocation-free, runs on every pointer move), BVH occlusion test and surface pick |
 | `registry.ts` | `getActiveViewport()` — the live controller, or `null` |
 | `theme.ts` | Reads a CSS token for canvas materials |
 | `Viewport.tsx` | Component wiring and overlays |
@@ -82,8 +82,9 @@ class SceneController {
   returns early and OrbitControls gets every drag, with no ring or hover.
 - **Picking:** `screenToRay(clientX, clientY)` returns a world-space `Ray` in
   model space. Pass a reusable `Ray` as the third argument to avoid allocations.
-  `picking.ts` raycasts against `meshView.object.geometry`, which is the
-  displayed creased geometry; the store's `MeshData` shares its coordinates.
+  `surface.ts` (`SurfaceIndex`) answers ray queries against the *source* mesh with
+  the engine's triangle BVH, built on the first query after a document opens, so
+  hovering a million-triangle part never walks every triangle.
 - **Overlay:** `setEdges(table, selection)` is the entry point. The mask is one
   byte per edge id. Passing the same `EdgeTable` object again only refreshes the
   selection buffer — a click or paint stroke never rebuilds the base layer.
@@ -119,9 +120,10 @@ mesh and the setting survives a preview update.
 
 Drag and drop anywhere on the viewport, the empty-state button, or the hidden
 file input. `.stl` only (binary or ASCII). The flow sets `phase: 'importing'`,
-yields two animation frames so the loading card paints, reads the file, calls
-`parseStl` and `computeBasicMeta`, then `setMeshOnly`. Parse failures set the
-store error and show a dismissible toast. The sample link fetches
+yields two animation frames so the loading card paints, reads the file and sends
+it to the geometry worker (`EngineClient.importStl`), which parses, repairs and
+builds the edge table; `setImported` then publishes the document. Parse failures set
+the store error and show a dismissible toast; the open document stays as it was. The sample link fetches
 `/fixtures/hook-base.stl` through the same path.
 
 ## Visual notes

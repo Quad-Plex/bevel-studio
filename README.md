@@ -246,10 +246,11 @@ instant. The 1 M import is dominated by the worker's repair pass.
   between rim and fillet shows facets.
 - With auto-limit on, a bevel is limited to half the wall or gap next to it;
   with it off the bevel can cut through thin walls.
-- Self-intersection checking is O(n²) and only runs on results up to 20 000
-  triangles.
+- Self-intersection checking sweeps along the x axis, so it is fast on real
+  results but still quadratic when most triangles span the same x range. It only
+  runs on results up to 20 000 triangles; above that the watertight check is the
+  gate.
 - Undo and redo cover the edge selection only, not the bevel parameters.
-- WASM heap growth across repeated previews is not measured.
 
 ## Documentation
 

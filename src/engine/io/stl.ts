@@ -37,8 +37,8 @@ export function parseStl(buffer: ArrayBuffer, tolerance = DEFAULT_TOLERANCE): Pa
     );
   }
 
-  const isBinary = looksBinary(bytes, buffer.byteLength);
-  const raw = isBinary ? readBinary(new DataView(buffer)) : readAscii(decodeAscii(bytes));
+  const isBinary = looksBinary(bytes);
+  const raw = isBinary ? readBinary(new DataView(buffer)) : readAscii(new TextDecoder().decode(bytes));
 
   if (raw.positions.length === 0) throw new Error('STL contains no triangles');
   if (raw.indices.length % 3 !== 0) {
@@ -55,21 +55,19 @@ export function parseStl(buffer: ArrayBuffer, tolerance = DEFAULT_TOLERANCE): Pa
   };
 }
 
-function looksBinary(bytes: Uint8Array, length: number): boolean {
-  if (length < 84) return false;
+/**
+ * Binary or ASCII. The size a binary header promises is authoritative; failing
+ * that, an ASCII file shows its keywords up front (also behind a byte-order mark or
+ * blank lines), and a binary one does not. A binary header that starts with "solid"
+ * (several exporters write one) used to send a file with a few bytes too many or too
+ * few down the ASCII path, which then reported that it contained no triangles.
+ */
+function looksBinary(bytes: Uint8Array): boolean {
+  if (bytes.length < 84) return false;
   const count = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(80, true);
-  // The length check is authoritative; a binary file may still start with "solid".
-  if (84 + count * 50 === length) return true;
-  const head = new TextDecoder().decode(bytes.subarray(0, 5)).toLowerCase();
-  return head !== 'solid';
-}
-
-function decodeAscii(bytes: Uint8Array): string {
-  try {
-    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-  } catch {
-    return new TextDecoder().decode(bytes);
-  }
+  if (84 + count * 50 === bytes.length) return true;
+  const head = new TextDecoder().decode(bytes.subarray(0, 2048)).toLowerCase();
+  return !/\b(?:facet|vertex|endsolid)\b/.test(head);
 }
 
 function readBinary(view: DataView): { positions: Float32Array; indices: Uint32Array } {
@@ -129,8 +127,14 @@ function readAscii(text: string): { positions: Float32Array; indices: Uint32Arra
  *
  * Uses a spatial hash on a grid of `tolerance` cells and checks all 27
  * neighbouring cells, so two points a hair apart that straddle a cell boundary
- * still merge. Buckets are linked lists (`head` + `next`) instead of arrays of
- * arrays: 3 M raw STL vertices must not allocate 3 M small arrays.
+ * still merge. The table is an open-addressing array of typed values and a vertex
+ * chain per cell (newest first), so 3 M raw STL vertices allocate neither 3 M small
+ * arrays nor a hash map entry per cell.
+ *
+ * Output vertices are always more than `tolerance` apart. A vertex that is
+ * *exactly* an earlier one therefore has no other candidate to be preferred over it,
+ * and is found in its own cell without scanning the other 26: that is five of every
+ * six vertices of a triangle soup.
  */
 export function weld(
   positions: Float32Array,
@@ -147,8 +151,30 @@ export function weld(
   const remap = new Uint32Array(vertexCount);
   const next = new Int32Array(vertexCount);
   next.fill(-1);
-  const head = new Map<number, number>();
+  let tableSize = 16;
+  while (tableSize < vertexCount * 2) tableSize <<= 1;
+  const mask = tableSize - 1;
+  /** newest output vertex of each occupied cell, + 1; the cell is that vertex's own */
+  const slots = new Int32Array(tableSize);
   let outCount = 0;
+
+  /** The slot of the cell (cx, cy, cz), or the empty slot where it would go. */
+  const slotOf = (cx: number, cy: number, cz: number): number => {
+    let slot = cellHash(cx, cy, cz) & mask;
+    for (;;) {
+      const entry = slots[slot];
+      if (entry === 0) return slot;
+      const v = (entry - 1) * 3;
+      if (
+        Math.round(outPos[v] * inv) === cx &&
+        Math.round(outPos[v + 1] * inv) === cy &&
+        Math.round(outPos[v + 2] * inv) === cz
+      ) {
+        return slot;
+      }
+      slot = (slot + 1) & mask;
+    }
+  };
 
   for (let i = 0; i < vertexCount; i++) {
     const x = positions[i * 3];
@@ -171,17 +197,27 @@ export function weld(
       const cy = Math.round(y * inv);
       const cz = Math.round(z * inv);
 
-      search: for (let dx = -1; dx <= 1; dx++) {
-        for (let dy = -1; dy <= 1; dy++) {
-          for (let dz = -1; dz <= 1; dz++) {
-            const bucket = head.get(cellHash(cx + dx, cy + dy, cz + dz));
-            for (let cand = bucket; cand !== undefined && cand >= 0; cand = next[cand]) {
-              const ex = outPos[cand * 3] - x;
-              const ey = outPos[cand * 3 + 1] - y;
-              const ez = outPos[cand * 3 + 2] - z;
-              if (ex * ex + ey * ey + ez * ez <= tol2) {
-                id = cand;
-                break search;
+      const own = slotOf(cx, cy, cz);
+      for (let cand = slots[own] - 1; cand >= 0; cand = next[cand]) {
+        if (outPos[cand * 3] === x && outPos[cand * 3 + 1] === y && outPos[cand * 3 + 2] === z) {
+          id = cand;
+          break;
+        }
+      }
+
+      if (id < 0) {
+        search: for (let dx = -1; dx <= 1; dx++) {
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dz = -1; dz <= 1; dz++) {
+              const at = slotOf(cx + dx, cy + dy, cz + dz);
+              for (let cand = slots[at] - 1; cand >= 0; cand = next[cand]) {
+                const ex = outPos[cand * 3] - x;
+                const ey = outPos[cand * 3 + 1] - y;
+                const ez = outPos[cand * 3 + 2] - z;
+                if (ex * ex + ey * ey + ez * ez <= tol2) {
+                  id = cand;
+                  break search;
+                }
               }
             }
           }
@@ -193,9 +229,9 @@ export function weld(
         outPos[id * 3] = x;
         outPos[id * 3 + 1] = y;
         outPos[id * 3 + 2] = z;
-        const h = cellHash(cx, cy, cz);
-        next[id] = head.get(h) ?? -1;
-        head.set(h, id);
+        // its cell's chain, newest first (the slot is still the cell's: nothing moved)
+        next[id] = slots[own] - 1;
+        slots[own] = id + 1;
       }
     } else {
       // Non-finite vertices cannot be hashed. Keep them unique; the repair

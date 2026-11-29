@@ -44,6 +44,7 @@ const wasm = await Module();
 wasm.setup();
 const { Manifold } = wasm;
 type V3 = [number, number, number];
+type V2 = [number, number];
 
 function toMesh(m: { getMesh(): { numProp: number; vertProperties: Float32Array; triVerts: Uint32Array; delete?: () => void } }): MeshData {
   const out = m.getMesh();
@@ -55,12 +56,12 @@ function toMesh(m: { getMesh(): { numProp: number; vertProperties: Float32Array;
   return { positions, indices };
 }
 
-const prism = (profile: number[][], h: number) => Manifold.extrude([profile], h);
+const prism = (profile: V2[], h: number) => Manifold.extrude([profile], h);
 const cube = (x: number, y: number, z: number) => Manifold.cube([x, y, z], false);
 const hull = (points: V3[]) => Manifold.hull(points);
-const ngon = (n: number, r: number): number[][] =>
+const ngon = (n: number, r: number): V2[] =>
   Array.from({ length: n }, (_, i) => [r * Math.cos((2 * Math.PI * i) / n), r * Math.sin((2 * Math.PI * i) / n)]);
-const star = (points: number, ro: number, ri: number): number[][] =>
+const star = (points: number, ro: number, ri: number): V2[] =>
   Array.from({ length: points * 2 }, (_, i) => {
     const r = i % 2 === 0 ? ro : ri;
     const a = (Math.PI * i) / points;
@@ -231,7 +232,7 @@ function runCase(a: Analyzed, c: Case): string[] {
   if ((r as { rimArcs?: number }).rimArcs) rolled++;
   if (!r.manifold) reasons.push('notWatertight');
   if (r.status !== 'NoError') reasons.push(`status:${r.status}`);
-  if (r.selfIntersections > 0) reasons.push('SI');
+  if ((r.selfIntersections ?? 0) > 0) reasons.push('SI');
   for (const w of r.warnings) {
     if (w.severity === 'error' && w.code !== 'bevel.selfIntersection' && w.code !== 'bevel.nonManifold') reasons.push(w.code);
   }

@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { exportModel } from '../state/export';
-import { useApp } from '../state/store';
+import { countSelected, useApp } from '../state/store';
 import { getActiveViewport } from '../viewport/registry';
 
 /** Keys that already do something on a focused control; never hijack them there. */
@@ -101,7 +101,9 @@ export function useShortcuts(): void {
           state.setShowWireframe(!state.showWireframe);
           break;
         case 'c':
-          if (!state.edges) return;
+          // The toolbar's Original / Bevel switch is disabled without a selection;
+          // the key must not flip it behind the user's back.
+          if (!state.edges || countSelected(state.selected) === 0) return;
           event.preventDefault();
           state.setShowPreview(!state.showPreview);
           break;

@@ -146,7 +146,7 @@ export function computeMeshMeta(
     totalSigned += compVolume6[c];
   }
 
-  const boundaryLoops = countBoundaryLoopsPerComponent(topo, table, compOf, compCount);
+  const boundaryLoops = countBoundaryLoopsPerComponent(table, compOf, compCount);
 
   let genus = 0;
   for (let c = 0; c < compCount; c++) {
@@ -228,7 +228,6 @@ function componentIds(topo: MeshTopology): Int32Array {
 }
 
 function countBoundaryLoopsPerComponent(
-  topo: MeshTopology,
   table: EdgeTable,
   compOf: Int32Array,
   compCount: number,

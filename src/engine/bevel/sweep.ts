@@ -1072,7 +1072,13 @@ function spherePoints(wasm: ManifoldToplevel, radius: number, segments: number):
   const key = `${radius}|${segments}`;
   let points = sphereCache.get(key);
   if (!points) {
-    points = vertsOf(wasm.Manifold.sphere(radius, segments));
+    const sphere = wasm.Manifold.sphere(radius, segments);
+    try {
+      points = vertsOf(sphere);
+    } finally {
+      // a width tick makes a new radius, so this is a WASM allocation per preview
+      sphere.delete();
+    }
     if (sphereCache.size > 64) sphereCache.clear();
     sphereCache.set(key, points);
   }

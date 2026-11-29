@@ -1,3 +1,4 @@
+import { exportBlocker } from '../engine/exportGate';
 import { formatNumber } from '../ui/format';
 import { getEngine } from './engine';
 import { useApp } from './store';
@@ -17,15 +18,11 @@ export async function exportModel(): Promise<void> {
   for (let i = 0; i < selected.length; i++) if (selected[i]) ids.push(i);
   if (ids.length === 0) return;
 
-  const current = preview?.meta ?? meta;
-  if (current && !current.watertight) {
-    state.setError('The current result is not watertight. Adjust the bevel before exporting.');
-    return;
-  }
-  if ((preview?.selfIntersections ?? 0) > 0) {
-    state.setError(
-      `The result has ${preview?.selfIntersections} self-intersecting triangle pairs. Deselect the tight corner edges before exporting.`,
-    );
+  // A quick refusal from the result on screen; the worker applies the same gate to
+  // the result it is about to write, which is the one that counts.
+  const blocked = exportBlocker((preview?.meta ?? meta)?.watertight ?? true, preview?.selfIntersections ?? 0);
+  if (blocked) {
+    state.setError(blocked);
     return;
   }
 

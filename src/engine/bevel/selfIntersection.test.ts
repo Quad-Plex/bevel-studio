@@ -83,4 +83,47 @@ describe('self-intersection gate', () => {
     ]);
     expect(countSelfIntersections(mesh)).toBe(1);
   });
+
+  it('finds every crossing among thousands of triangles, whatever their order', () => {
+    // A lattice of flat 1 mm triangles 5 mm apart, and a vertical triangle through
+    // 40 of them. Nothing else touches: the answer is exactly those 40 pairs.
+    let state = 7;
+    const random = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state / 0x100000000;
+    };
+    const triangles: number[][][] = [];
+    const slots: number[] = [];
+    for (let ix = 0; ix < 50; ix++) {
+      for (let iy = 0; iy < 50; iy++) {
+        const x = ix * 5;
+        const y = iy * 5;
+        triangles.push([[x, y, 0], [x + 1, y, 0], [x, y + 1, 0]]);
+        slots.push(triangles.length - 1);
+      }
+    }
+    const crossed = new Set<number>();
+    while (crossed.size < 40) crossed.add(Math.floor(random() * slots.length));
+    for (const t of crossed) {
+      const [[x, y]] = triangles[t];
+      triangles.push([[x + 0.2, y + 0.2, -2], [x + 0.6, y + 0.2, 2], [x + 0.4, y + 0.6, 2]]);
+    }
+
+    // shuffle, so the sweep order is nothing like the index order
+    const order = triangles.map((_, i) => i);
+    for (let i = order.length - 1; i > 0; i--) {
+      const j = Math.floor(random() * (i + 1));
+      [order[i], order[j]] = [order[j], order[i]];
+    }
+    const mesh = meshOf(order.map((i) => triangles[i]));
+
+    const pairs: string[] = [];
+    const count = countSelfIntersections(mesh, (a, b) => pairs.push(`${a}:${b}`));
+    expect(count).toBe(40);
+    expect(new Set(pairs).size).toBe(40);
+    for (const pair of pairs) {
+      const [a, b] = pair.split(':').map(Number);
+      expect(a).toBeLessThan(b); // reported in index order, as before
+    }
+  });
 });

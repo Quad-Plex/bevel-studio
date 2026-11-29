@@ -1,6 +1,7 @@
 import type { SceneController } from './scene';
 
 let active: SceneController | null = null;
+const listeners = new Set<(controller: SceneController | null) => void>();
 
 /**
  * The selection workstream (and any other viewport consumer) reaches the live
@@ -13,8 +14,21 @@ export function getActiveViewport(): SceneController | null {
 
 export function setActiveViewport(controller: SceneController): void {
   active = controller;
+  for (const listener of listeners) listener(active);
 }
 
 export function clearActiveViewport(controller: SceneController): void {
-  if (active === controller) active = null;
+  if (active !== controller) return;
+  active = null;
+  for (const listener of listeners) listener(null);
+}
+
+/** Call `listener` whenever the live controller changes; returns the unsubscribe function. */
+export function subscribeActiveViewport(
+  listener: (controller: SceneController | null) => void,
+): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
 }

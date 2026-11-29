@@ -6,6 +6,90 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.1] — 2026-11-29
+
+A maintenance release from a full audit of the code: memory the kernel never
+gave back, two ways past the export gate, a hang, and a good deal of avoidable
+work in the import, preview and brush paths. The geometry is unchanged: 54 hook
+bevels (outside, inside and mixed edges, three widths, three segment counts,
+Auto-limit on and off) produce byte-identical meshes and STL files to 0.9.0, and
+`npm run stress` with 6 seeds per shape and Auto-limit on (234 runs) gives the
+same result, 0 failing, with the same rolling-ball and mitred-corner counts.
+
+### Fixed
+
+- The kernel gave no WASM memory back. Each bevel kept its boolean result, the
+  shells it was split into, every retry's solid and the corner spheres it built,
+  and the base solid of a replaced document stayed alive too, none of which the
+  garbage collector can see. Over 100 consecutive bevels of the sample hook the
+  process grew from 81 to 358 MB (and was still climbing by about 1.5 MB per
+  bevel); it now levels off near 220 MB. What leaked was the size of the result
+  itself, so a large part leaked far more per preview. Opening another file now
+  releases the old document's solids at once.
+- Export could write a result nobody had checked. The main thread refused only
+  what the preview on screen showed, which may be a step behind the parameters
+  the export carries, and the worker wrote whatever the kernel returned. The
+  worker now applies the same gate (watertight, no crossing triangles) to the
+  result it is about to write, and says why when it refuses.
+- The exported file is the previewed one. Export used to run the whole bevel a
+  second time, which on a heavy part can come out differently (the kernel's
+  narrower retries are given a time budget) and always cost the full boolean
+  again. The worker keeps the last result and reuses it for the same document,
+  edges, width, segments, profile and Auto-limit.
+- The inspector's Export button looked at the original model's checks while the
+  Original view was shown, so a result that could not be exported looked fine
+  there; it now always follows the bevel.
+- A binary STL whose 80-byte header starts with `solid` (several CAD exporters
+  write one) and whose size is not exactly the one the header promises was read as
+  ASCII and reported to contain no triangles. Files with trailing bytes now open,
+  a truncated one says so, and an ASCII file behind a byte-order mark or blank
+  lines is recognised too.
+- `EngineClient.preview()` on a disposed client returned a promise that never
+  settled, and any other request on one started a new worker nothing would stop.
+  Both now reject at once.
+- `C` flipped between Original and Bevel with nothing selected, where the
+  toolbar switch is disabled, leaving the view on Original the next time edges
+  were picked.
+- Two notices in the same millisecond shared an id, so the second did not
+  restart the toast's timer.
+- `tools/` was never type-checked: `npm run typecheck` now covers it, and the three
+  errors it hid are fixed (the acceptance script passed a file name where
+  `parseStl` takes a weld tolerance; the guard that ignored it is what kept that
+  harmless).
+
+### Changed
+
+- Import and bevel are two to three times faster on large parts. Measured back to
+  back on one machine with `npm run bench` (1 080 000 triangles, 400 edges):
+  parse and weld 2.6 s → 0.8 s, repair and edge table 8.7 s → 3.9 s, bevel
+  21.1 s → 6.3 s. The kernel's final weld built a string key for each of 27 grid
+  cells per vertex, most of the bevel's time in a profile; the STL weld,
+  duplicate-face removal, edge numbering in both topology builders and the width
+  limit's spatial hash used maps of boxed numbers and strings. They are
+  typed-array tables now, and number, weld and drop exactly as before. The
+  cap-sliver pass no longer builds an edge table and a dozen arrays per triangle
+  just to find that a part has none.
+- The self-intersection check sweeps along x instead of testing every pair of
+  triangles (up to 2·10⁸ box tests for every preview of a 20 000-triangle result).
+  It tests the same pairs, so counts are unchanged.
+- The brush hit test allocates nothing per edge and skips an edge whose screen
+  box is clear of the ring before measuring it. It runs for every feature edge on
+  every pointer move, and used to allocate about ten small arrays and objects for
+  each. Results are identical (checked on 800 random queries and 20 000 segment
+  pairs).
+- The selection count is remembered per selection (the toolbar asked for it on
+  every store update, a pass over every edge each time), a shading change no longer
+  re-validates the materials on every preview, and the brush follows the viewport
+  through a subscription instead of polling for it once a second.
+- The worker no longer keeps the edge table after sending it: nothing read it,
+  and it held tens of megabytes on a large part.
+
+### Removed
+
+- `EdgePicker` (`viewport/picking.ts`), which nothing used since the brush
+  replaced click picking, and the store's `setMeshOnly`. The viewport README, which
+  described both, is brought up to date.
+
 ## [0.9.0] — 2026-11-29
 
 ### Changed

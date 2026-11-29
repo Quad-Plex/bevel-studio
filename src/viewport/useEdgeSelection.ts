@@ -8,7 +8,7 @@ import { Ray, Vector3 } from 'three';
 import { useApp } from '../state/store';
 import { brushableEdges, edgesInBrush } from './brush';
 import type { HoverMode } from './edgeView';
-import { getActiveViewport } from './registry';
+import { getActiveViewport, subscribeActiveViewport } from './registry';
 import { SurfaceIndex } from './surface';
 
 /**
@@ -78,21 +78,21 @@ export function useEdgeSelection(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [radius, selected, brushing]);
 
-  // Hover follows camera moves too (wheel zoom, orbit with the keyboard).
+  // Hover follows camera moves too (wheel zoom, orbit with the keyboard). The
+  // viewport can be replaced (StrictMode remounts it), so follow the registry.
   useEffect(() => {
     let attached: ReturnType<typeof getActiveViewport> = null;
     const onChange = () => scheduleHover();
-    const attach = () => {
-      const controller = getActiveViewport();
+    const attach = (controller: ReturnType<typeof getActiveViewport>) => {
       if (controller === attached) return;
       attached?.controls.removeEventListener('change', onChange);
       controller?.controls.addEventListener('change', onChange);
       attached = controller;
     };
-    attach();
-    const timer = window.setInterval(attach, 1000);
+    attach(getActiveViewport());
+    const unsubscribe = subscribeActiveViewport(attach);
     return () => {
-      window.clearInterval(timer);
+      unsubscribe();
       attached?.controls.removeEventListener('change', onChange);
       // StrictMode remounts: a cancelled frame must not block the next one.
       cancelAnimationFrame(frame.current);

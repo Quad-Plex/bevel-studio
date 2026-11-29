@@ -132,7 +132,6 @@ const NARROWER = [0.97, 0.6, 0.4, 0.2];
  */
 const RIM_CANAL_MAX_TRIANGLES = 12_000;
 /** The narrower attempts stop once they would take the whole bevel past this (a live preview must stay responsive). */
-
 const NARROW_BUDGET_MS = 2500;
 
 /**
@@ -184,6 +183,23 @@ function topologyFor(mesh: MeshData): CachedMesh {
   const entry: CachedMesh = { topo, bvh: null, base, baseStatus, baseVolume, baseShells: null, hull: null };
   cache.set(mesh, entry);
   return entry;
+}
+
+/**
+ * Drop what the kernel cached for `mesh` (its topology, BVH and the solids built
+ * from it) and release the WASM memory behind them now. The worker calls this
+ * when a new file replaces the open one: the base solid of a large part is
+ * hundreds of megabytes, and waiting for the garbage collector to notice that the
+ * old mesh is gone (it cannot see the WASM heap) let a few imports exhaust it.
+ * The mesh stays usable; a later `bevelMesh` simply builds the cache again.
+ */
+export function releaseMesh(mesh: MeshData | null | undefined): void {
+  if (!mesh) return;
+  const entry = cache.get(mesh);
+  if (!entry) return;
+  cache.delete(mesh);
+  free(entry.base);
+  free(entry.hull);
 }
 
 function bvhFor(cached: CachedMesh, mesh: MeshData): TriangleBvh {
@@ -422,14 +438,48 @@ export function meshToStl(mesh: MeshData): ArrayBuffer {
  * points that straddle a grid boundary still merge; the naive one-cell version
  * does not.
  */
-function weldMesh(positions: Float32Array, indices: Uint32Array, tolerance: number): MeshData {
+export function weldMesh(positions: Float32Array, indices: Uint32Array, tolerance: number): MeshData {
   const inv = 1 / tolerance;
   const tol2 = tolerance * tolerance;
-  const cells = new Map<string, number[]>();
-  const outPos: number[] = [];
-  const remap = new Uint32Array(positions.length / 3);
+  const vertexCount = positions.length / 3;
+  const outPos = new Float32Array(positions.length);
+  const remap = new Uint32Array(vertexCount);
+  let outCount = 0;
 
-  for (let i = 0; i < positions.length / 3; i++) {
+  // Occupied grid cells, in an open-addressing table over typed arrays (this runs
+  // on every preview, over a result of up to a million triangles: a string key per
+  // lookup, 27 lookups per vertex, was the largest cost of the whole cleanup).
+  // `slots` holds a cell number + 1; each cell keeps its coordinates and the
+  // vertices in it as a list in insertion order, so the first match in the same
+  // scan order as before wins and the output does not change.
+  let tableSize = 16;
+  while (tableSize < vertexCount * 2) tableSize <<= 1;
+  const mask = tableSize - 1;
+  const slots = new Int32Array(tableSize);
+  const cellX = new Float64Array(vertexCount);
+  const cellY = new Float64Array(vertexCount);
+  const cellZ = new Float64Array(vertexCount);
+  const head = new Int32Array(vertexCount);
+  const tail = new Int32Array(vertexCount);
+  const next = new Int32Array(vertexCount).fill(-1);
+  let cellCount = 0;
+
+  const slotOf = (cx: number, cy: number, cz: number): number => {
+    let h = Math.imul(cx | 0, 0x8da6b343) ^ Math.imul(cy | 0, 0xd8163841) ^ Math.imul(cz | 0, 0xcb1ab31f);
+    h = Math.imul(h ^ (h >>> 16), 0x45d9f3b);
+    return (h ^ (h >>> 16)) & mask;
+  };
+  /** The cell at (cx, cy, cz), or -1 when no vertex is in it. */
+  const findCell = (cx: number, cy: number, cz: number): number => {
+    for (let slot = slotOf(cx, cy, cz); ; slot = (slot + 1) & mask) {
+      const entry = slots[slot];
+      if (entry === 0) return -1;
+      const cell = entry - 1;
+      if (cellX[cell] === cx && cellY[cell] === cy && cellZ[cell] === cz) return cell;
+    }
+  };
+
+  for (let i = 0; i < vertexCount; i++) {
     const x = positions[i * 3];
     const y = positions[i * 3 + 1];
     const z = positions[i * 3 + 2];
@@ -440,9 +490,9 @@ function weldMesh(positions: Float32Array, indices: Uint32Array, tolerance: numb
     for (let dx = -1; dx <= 1 && id < 0; dx++) {
       for (let dy = -1; dy <= 1 && id < 0; dy++) {
         for (let dz = -1; dz <= 1 && id < 0; dz++) {
-          const bucket = cells.get(`${cx + dx},${cy + dy},${cz + dz}`);
-          if (!bucket) continue;
-          for (const cand of bucket) {
+          const cell = findCell(cx + dx, cy + dy, cz + dz);
+          if (cell < 0) continue;
+          for (let cand = head[cell]; cand >= 0; cand = next[cand]) {
             const ex = outPos[cand * 3] - x;
             const ey = outPos[cand * 3 + 1] - y;
             const ez = outPos[cand * 3 + 2] - z;
@@ -455,19 +505,33 @@ function weldMesh(positions: Float32Array, indices: Uint32Array, tolerance: numb
       }
     }
     if (id < 0) {
-      id = outPos.length / 3;
-      outPos.push(x, y, z);
-      const key = `${cx},${cy},${cz}`;
-      const bucket = cells.get(key);
-      if (bucket) bucket.push(id);
-      else cells.set(key, [id]);
+      id = outCount++;
+      outPos[id * 3] = x;
+      outPos[id * 3 + 1] = y;
+      outPos[id * 3 + 2] = z;
+      let cell = findCell(cx, cy, cz);
+      if (cell < 0) {
+        // (a non-finite coordinate never equals itself, so it gets a cell of its own)
+        cell = cellCount++;
+        cellX[cell] = cx;
+        cellY[cell] = cy;
+        cellZ[cell] = cz;
+        head[cell] = id;
+        tail[cell] = id;
+        let slot = slotOf(cx, cy, cz);
+        while (slots[slot] !== 0) slot = (slot + 1) & mask;
+        slots[slot] = cell + 1;
+      } else {
+        next[tail[cell]] = id;
+        tail[cell] = id;
+      }
     }
     remap[i] = id;
   }
 
   const outIdx = new Uint32Array(indices.length);
   for (let i = 0; i < indices.length; i++) outIdx[i] = remap[indices[i]];
-  return { positions: new Float32Array(outPos), indices: outIdx };
+  return { positions: outPos.slice(0, outCount * 3), indices: outIdx };
 }
 
 
@@ -505,6 +569,20 @@ interface Attempt extends CleanupResult {
 /** Drop zero-volume fragments, weld at 1e-3 and rebuild the Manifold. */
 function cleanup(raw: Manifold, baseVolume: number, instance: ManifoldToplevel, stitchStep = 0): CleanupResult {
   const parts = raw.decompose();
+  // Every handle made here that the result does not carry is released when this
+  // returns: they are WASM allocations the garbage collector cannot see.
+  const result = cleanupParts(raw, parts, baseVolume, instance, stitchStep);
+  for (const part of parts) if (part !== result.manifold) free(part);
+  return result;
+}
+
+function cleanupParts(
+  raw: Manifold,
+  parts: Manifold[],
+  baseVolume: number,
+  instance: ManifoldToplevel,
+  stitchStep: number,
+): CleanupResult {
   const eps = Math.max(1e-9, Math.abs(baseVolume) * 1e-9);
   const keep: Manifold[] = [];
   for (const part of parts) {
@@ -588,6 +666,8 @@ function cleanup(raw: Manifold, baseVolume: number, instance: ManifoldToplevel, 
         } else free(trial);
       }
     }
+    // The union of several shells is ours alone; a part is freed by `cleanup`.
+    if (keep.length > 1) free(out);
     return {
       manifold: rebuilt,
       mesh: final.mesh,
@@ -602,11 +682,13 @@ function cleanup(raw: Manifold, baseVolume: number, instance: ManifoldToplevel, 
     };
   }
 
+  const status = rebuilt ? safeStatus(rebuilt) : 'NotManifold';
+  free(rebuilt);
   return {
     manifold: out,
     mesh: source.mesh,
     faceIds: source.faceIds,
-    status: rebuilt ? safeStatus(rebuilt) : 'NotManifold',
+    status,
     shells,
     volume: safeVolume(out),
     droppedComponents: parts.length - keep.length,
@@ -805,10 +887,19 @@ function bevelOnce(
   const leanOff = new Set<string>();
   const chainKey = (chain: PlannedSweep[]) => chain.map((sweep) => sweep.edge).join('>');
   // --- one boolean attempt -------------------------------------------------
+  // Every attempt keeps its solid (the result's `genus` is read off the chosen one);
+  // they are all released together before `bevelOnce` returns.
+  const attempts: Attempt[] = [];
+  const releaseAttempts = (): void => {
+    for (const spent of attempts) if (spent.manifold !== base) free(spent.manifold);
+    attempts.length = 0;
+  };
   const attempt = (inset: number): Attempt => {
     const owned: Manifold[] = [];
     try {
-      return attemptBody(inset, owned);
+      const made = attemptBody(inset, owned);
+      attempts.push(made);
+      return made;
     } finally {
       for (const m of owned) free(m);
     }
@@ -962,7 +1053,9 @@ function bevelOnce(
           for (const m of badFills) fillSolids.splice(fillSolids.indexOf(m), 1);
           for (const m of badLate) lateFills.splice(lateFills.indexOf(m), 1);
           failedSolids += badCuts.length + badFills.length + badLate.length;
+          const failed = raw;
           raw = combine();
+          if (failed !== base && failed !== raw) free(failed);
         }
       }
     } catch (error) {
@@ -1038,6 +1131,10 @@ function bevelOnce(
       };
     }
 
+    // The boolean's own handle is spent once cleanup has read it (the base solid is
+    // the kernel's, shared by every attempt).
+    if (cleaned.manifold !== raw && raw !== base) free(raw);
+
     return {
       ...cleaned,
       buildMs,
@@ -1086,7 +1183,7 @@ function bevelOnce(
   // facet sweeps, which is valid if rough at a steep slant.
   if (plan.rimArcs.length > 0 && (!first.ok || first.failedCorners > 0 || first.mesh.indices.length / 3 > 20_000 || defects(first) > 0)) {
     // (the base solid is cached and is what a failed boolean hands back: it is not ours to free)
-    if (first.manifold !== base) free(first.manifold);
+    releaseAttempts();
     return bevelOnce(mesh, edgeIds, params, maxWidth, { ...options, rimCanal: false });
   }
 
@@ -1264,6 +1361,7 @@ function bevelOnce(
   meta.boundaryEdges = 0;
   meta.nonManifoldEdges = 0;
   meta.genus = genusOf(chosen);
+  releaseAttempts();
 
   return {
     mesh: chosen.mesh,

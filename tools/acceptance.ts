@@ -63,7 +63,6 @@ const baseParsed = parseStl(
     const b = readFileSync(resolve(root, 'public/fixtures/hook-base.stl'));
     return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
   })(),
-  'hook-base.stl',
 );
 const analyzed = analyzeParsedStl(baseParsed, 'hook-base.stl');
 const reference = readFixture('hook-reference.stl');

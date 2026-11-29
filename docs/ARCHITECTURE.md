@@ -9,7 +9,7 @@ the same code runs in a worker, in Node tools and in tests.
 | Context | Owns | Never does |
 |---|---|---|
 | Main thread (`src/app`, `src/panels`, `src/state`, `src/viewport`) | UI state, three.js scene, pointer picking, preview scheduling | Geometry maths |
-| Worker (`src/engine/worker.ts`) | The repaired source mesh, the canonical edge table, the session epoch | Rendering, UI state |
+| Worker (`src/engine/worker.ts`) | The repaired source mesh, the kernel's cached solids for it, the last bevel result, the session epoch | Rendering, UI state |
 | WASM (`manifold-3d`) | Solid booleans for the rolling-ball cut | File I/O, topology |
 
 The main thread holds render copies only. Every message carries an `id`;
@@ -25,17 +25,28 @@ each import. A job whose epoch no longer matches is answered with
    fills holes up to 64 edges and removes tiny shells.
 3. `src/engine/topo/` builds the canonical edge table: vertex pair, dihedral
    angle, convexity, flags and per-edge `maxWidth`.
-4. The worker keeps the source mesh and edge table, then posts render arrays
-   and the edge table as transferable buffers. It copies every buffer before
-   transferring, so its own data is never detached.
+4. The worker keeps the source mesh, then posts render arrays and the edge
+   table as transferable buffers (the table is the main thread's from here on;
+   the worker never reads it again). It copies every buffer before transferring,
+   so its own data is never detached. When a new file replaces the open one, the
+   kernel's cache for the old mesh (its base solid and hull, which live in WASM
+   memory the garbage collector cannot see) is released first (`releaseMesh`).
 
 ## Preview and export
 
 `EngineClient` allows one geometry job at a time. A burst of slider changes
 collapses to the newest request (`queued`), because `bevelMesh` is synchronous
-inside the worker and cannot be preempted. Preview and export both call the
-same `bevelMesh` with the app's parameters; export additionally serialises the
-result to binary STL.
+inside the worker and cannot be preempted. Preview and export both go through the
+same `bevelMesh` call with the app's parameters; the worker remembers the last
+result (`resultCache.ts`: same document, same edges, same width, segments,
+profile and Auto-limit), so exporting what the preview just showed writes that very
+mesh instead of running the kernel again (a second run of a heavy bevel can come
+out different, since the kernel's narrower retries are given a time budget).
+
+Export is gated in the worker, not only in the UI: a result that is not watertight
+or whose triangles cross is refused there (`exportGate.ts`), whatever the main
+thread believed about the preview it was showing. Only then is the result
+serialised to binary STL.
 
 `bevelMesh` runs in three steps:
 
@@ -171,7 +182,8 @@ watertight, crosses itself or has inverted faces, with the case to replay.
 |---|---|
 | `src/engine/io/stl.ts` | Parse, weld, STL serialisation |
 | `src/engine/repair/` | Mesh repair pipeline |
-| `src/engine/topo/` | Canonical edges, union-find, metadata |
+| `src/engine/topo/` | Canonical edges (`edgeIndex.ts` is the typed hash both topology builders number them with), union-find, metadata |
+| `src/engine/exportGate.ts`, `resultCache.ts` | The export gate the worker applies, and the last-bevel cache that lets export reuse the preview |
 | `src/engine/bevel/` | Plan (`plan.ts`), sweeps and blends (`sweep.ts`), BVH (`bvh.ts`), boolean and validation (`kernel.ts`), closing of hairline steps (`stitch.ts`) |
 | `src/engine/worker.ts` | Session state, job serialisation, epoch checks |
 | `src/engine/client.ts` | Main-thread façade, coalescing, timeouts, errors |

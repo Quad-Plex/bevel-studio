@@ -1,0 +1,127 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import type { BevelKernelResult } from './bevel/kernel';
+import type { WorkerRequest, WorkerResponse } from './protocol';
+import { DEFAULT_BEVEL, EDGE_CONVEX } from './types';
+
+// The kernel is real except for what a test asks it to get wrong: a width of 9 mm
+// is answered with a result that is not a closed solid, and one of 8 mm with one
+// whose triangles cross.
+const calls = vi.hoisted(() => ({ bevel: 0, released: 0 }));
+vi.mock('./bevel/kernel', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./bevel/kernel')>();
+  return {
+    ...actual,
+    bevelMesh: vi.fn((...args: Parameters<typeof actual.bevelMesh>) => {
+      calls.bevel++;
+      const result = actual.bevelMesh(...args);
+      const width = args[2].width;
+      if (width === 9) return { ...result, manifold: false, meta: { ...result.meta, watertight: false } };
+      if (width === 8) return { ...result, selfIntersections: 3 };
+      return result;
+    }),
+    releaseMesh: vi.fn((mesh: Parameters<typeof actual.releaseMesh>[0]) => {
+      calls.released++;
+      actual.releaseMesh(mesh);
+    }),
+  };
+});
+
+const posted: WorkerResponse[] = [];
+const scope = { postMessage: (message: WorkerResponse) => void posted.push(message), onmessage: null as unknown };
+(globalThis as unknown as { self: unknown }).self = scope;
+
+type Body<T extends WorkerRequest = WorkerRequest> = T extends unknown ? Omit<T, 'id'> : never;
+
+let nextId = 1;
+function send(request: Body): number {
+  const id = nextId++;
+  (scope.onmessage as (event: { data: WorkerRequest }) => void)({ data: { ...request, id } as WorkerRequest });
+  return id;
+}
+async function answer(id: number): Promise<WorkerResponse> {
+  return vi.waitFor(
+    () => {
+      const found = posted.find((message) => message.id === id && message.type !== 'progress');
+      if (!found) throw new Error(`no answer to ${id} yet`);
+      return found;
+    },
+    { timeout: 30_000, interval: 5 },
+  );
+}
+
+describe('geometry worker', () => {
+  let epoch = 0;
+  let edges: Uint32Array;
+
+  beforeAll(async () => {
+    await import('./worker');
+    const file = readFileSync(resolve(__dirname, '../../public/fixtures/hook-base.stl'));
+    const buffer = file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer;
+    const imported = await answer(send({ type: 'import', buffer, name: 'hook.stl' }));
+    if (imported.type !== 'imported') throw new Error('the sample did not import');
+    epoch = imported.epoch;
+    const table = imported.edges;
+    const flags = new Uint8Array(table.flags);
+    const dihedral = new Float32Array(table.dihedral);
+    edges = Uint32Array.from(
+      Array.from({ length: table.count }, (_, i) => i).filter((i) => flags[i] & EDGE_CONVEX && dihedral[i] > 30),
+    );
+  }, 60_000);
+
+  const job = (type: 'preview' | 'export', width: number, ids: Uint32Array = edges): Body => {
+    const params = { ...DEFAULT_BEVEL, width };
+    return type === 'preview'
+      ? { type, edges: ids.slice(), params, epoch }
+      : { type, edges: ids.slice(), params, epoch, format: 'stl' };
+  };
+
+  it('previews, and writes the very result it previewed without bevelling again', async () => {
+    const before = calls.bevel;
+    const preview = await answer(send(job('preview', 0.4)));
+    expect(preview.type).toBe('previewed');
+    expect(calls.bevel).toBe(before + 1);
+
+    const exported = await answer(send(job('export', 0.4)));
+    expect(exported.type).toBe('exported');
+    expect(calls.bevel).toBe(before + 1); // reused
+
+    if (preview.type !== 'previewed' || exported.type !== 'exported') throw new Error('unreachable');
+    const triangles = preview.indices.byteLength / 12;
+    expect(exported.bytes.byteLength).toBe(84 + triangles * 50);
+    expect(exported.name).toBe('hook-beveled.stl');
+  });
+
+  it('bevels again when the width, or the edges, are not the ones previewed', async () => {
+    const before = calls.bevel;
+    await answer(send(job('preview', 0.45)));
+    await answer(send(job('export', 0.35)));
+    expect(calls.bevel).toBe(before + 2);
+
+    await answer(send(job('export', 0.35, edges.slice(0, edges.length - 1))));
+    expect(calls.bevel).toBe(before + 3);
+  });
+
+  it('refuses to write a result that is not watertight, however the preview looked', async () => {
+    const reply = await answer(send(job('export', 9)));
+    expect(reply).toMatchObject({ type: 'error', message: expect.stringMatching(/not watertight/) });
+  });
+
+  it('refuses to write a result whose triangles cross', async () => {
+    const reply = await answer(send(job('export', 8)));
+    expect(reply).toMatchObject({ type: 'error', message: expect.stringMatching(/crosses itself \(3 triangle pairs\)/) });
+  });
+
+  it('answers a job for a document that has been replaced with a superseded error, and releases the old solids', async () => {
+    const released = calls.released;
+    const file = readFileSync(resolve(__dirname, '../../public/fixtures/hook-base.stl'));
+    const buffer = file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer;
+    const imported = await answer(send({ type: 'import', buffer, name: 'again.stl' }));
+    expect(imported.type).toBe('imported');
+    expect(calls.released).toBe(released + 1);
+
+    const stale = await answer(send(job('preview', 0.4))); // carries the old epoch
+    expect(stale).toMatchObject({ type: 'error', code: 'superseded' });
+  });
+});

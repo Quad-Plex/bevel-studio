@@ -29,6 +29,8 @@ export const BRUSH_MAX = 80;
 const SHARP_DEG = 20;
 /** How many selection steps Ctrl+Z can walk back. */
 const HISTORY_LIMIT = 50;
+/** Notices are numbered, not timed: two in one millisecond must still restart the toast. */
+let noticeCount = 0;
 
 /**
  * What a drag on the model does. `select` paints edges with the brush; `orbit`
@@ -103,8 +105,6 @@ export interface AppStore {
   requestOpen(): void;
 
   beginImport(fileName: string): void;
-  /** Temporary shell-only import (no topology yet); engine import uses setImported. */
-  setMeshOnly(fileName: string, mesh: MeshData, meta: MeshMeta): void;
   setImported(
     fileName: string,
     mesh: MeshData,
@@ -215,30 +215,13 @@ export const useApp = create<AppStore>((set, get) => ({
     });
   },
   setExporting: (exporting) => set({ exporting }),
-  setNotice: (text) => set({ notice: text ? { id: Date.now(), text } : null }),
+  setNotice: (text) => set({ notice: text ? { id: ++noticeCount, text } : null }),
   setHelpOpen: (helpOpen) => set({ helpOpen }),
   requestOpen: () => set((s) => ({ openRequest: s.openRequest + 1 })),
 
   // The name being read is kept apart from `fileName`: the open document keeps
   // its own name until the new one has actually loaded.
   beginImport: (name) => set({ phase: 'importing', importingName: name, error: null }),
-
-  setMeshOnly: (fileName, mesh, meta) =>
-    set({
-      phase: 'ready',
-      fileName,
-      mesh,
-      meta,
-      edges: null,
-      selected: null,
-      preview: null,
-      warnings: [],
-      repairs: [],
-      history: [],
-      future: [],
-      progress: null,
-      error: null,
-    }),
 
   setImported: (fileName, mesh, edges, meta, warnings, repairs = []) => {
     const selected = new Uint8Array(edges.count);
@@ -360,10 +343,22 @@ export const useApp = create<AppStore>((set, get) => ({
     }),
 }));
 
+/**
+ * How many edges a selection mask holds. Masks are never changed once they are in
+ * the store (every edit makes a copy), so the count is remembered per mask: the
+ * toolbar asks on every store update, and a pass over a million-edge mask for each
+ * one added up during a brush stroke.
+ */
+const selectedCounts = new WeakMap<Uint8Array, number>();
+
 export function countSelected(selected: Uint8Array | null): number {
   if (!selected) return 0;
-  let n = 0;
-  for (let i = 0; i < selected.length; i++) n += selected[i];
+  let n = selectedCounts.get(selected);
+  if (n === undefined) {
+    n = 0;
+    for (let i = 0; i < selected.length; i++) n += selected[i];
+    selectedCounts.set(selected, n);
+  }
   return n;
 }
 

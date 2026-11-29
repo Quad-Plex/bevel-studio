@@ -605,7 +605,8 @@ function boxFromBounds(bounds: Bounds): Box3 {
 }
 
 /** Soft elliptical falloff used for the contact shadow under the part. */
-function createContactTexture(): CanvasTexture {  const size = 256;
+function createContactTexture(): CanvasTexture {
+  const size = 256;
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
