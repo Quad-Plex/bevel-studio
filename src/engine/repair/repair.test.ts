@@ -55,6 +55,46 @@ function referenceDedupe(indices: Uint32Array): number[] {
   return out;
 }
 
+/**
+ * A height field: one cell of `size` mm per entry, a block up to its height, written as a
+ * soup (every face has corners of its own, the way an STL carries them) wound outward.
+ */
+function heightField(heights: number[][], size = 10): MeshData {
+  const tri: number[] = [];
+  const quad = (a: number[], b: number[], c: number[], d: number[], outward: number[]) => {
+    const n = [0, 1, 2].map((i) => {
+      const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+      const v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+      return [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]][i];
+    });
+    const flip = n[0] * outward[0] + n[1] * outward[1] + n[2] * outward[2] < 0;
+    const order = flip ? [a, d, c, a, c, b] : [a, b, c, a, c, d];
+    for (const q of order) tri.push(...q);
+  };
+  const rows = heights.length;
+  const cols = heights[0].length;
+  const h = (i: number, j: number) => (i < 0 || j < 0 || i >= rows || j >= cols ? 0 : heights[i][j]);
+  for (let i = 0; i < rows; i++) {
+    for (let j = 0; j < cols; j++) {
+      const x0 = j * size, x1 = x0 + size, y0 = i * size, y1 = y0 + size, z = heights[i][j];
+      quad([x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z], [0, 0, 1]);
+      quad([x0, y0, 0], [x1, y0, 0], [x1, y1, 0], [x0, y1, 0], [0, 0, -1]);
+      // a wall on each side that is taller than the cell beside it, from that cell's top up
+      const sides: [number, number, number[], number[][]][] = [
+        [i - 1, j, [0, -1, 0], [[x0, y0], [x1, y0]]],
+        [i + 1, j, [0, 1, 0], [[x0, y1], [x1, y1]]],
+        [i, j - 1, [-1, 0, 0], [[x0, y0], [x0, y1]]],
+        [i, j + 1, [1, 0, 0], [[x1, y0], [x1, y1]]],
+      ];
+      for (const [ni, nj, outward, [p, q]] of sides) {
+        const low = h(ni, nj);
+        if (z > low) quad([p[0], p[1], low], [q[0], q[1], low], [q[0], q[1], z], [p[0], p[1], z], outward);
+      }
+    }
+  }
+  return { positions: new Float32Array(tri), indices: Uint32Array.from({ length: tri.length / 3 }, (_, i) => i) };
+}
+
 describe('duplicate faces', () => {
   it('keeps the first of a face from whichever corner it repeats, and lets a face that comes back the other way round cancel it', () => {
     const mesh: MeshData = {
@@ -240,6 +280,29 @@ describe('damaged files', () => {
     expect(repaired.meta.shells).toBe(2);
     expect(repaired.meta.flippedTriangles).toBe(0);
     expect(repaired.repairs.find((record) => record.code === 'nonManifold')?.detail).toContain('along 1 edge');
+  });
+
+  it('splits the edge where two blocks of one solid touch along a line (a 2 × 2 checkerboard of heights)', () => {
+    // The two tall blocks meet along one vertical line, and the low blocks join them, so it is
+    // one surface with four triangles on that edge: "not watertight", and nothing to pull
+    // apart as separate bodies. The edge becomes two, sharing the vertex at the lower end.
+    const repaired = analyzeMesh(heightField([[10, 5], [5, 10]]), 'checker');
+    expect(repaired.meta.watertight).toBe(true);
+    expect(repaired.meta.nonManifoldEdges).toBe(0);
+    expect(repaired.meta.boundaryEdges).toBe(0);
+    expect(repaired.meta.volume).toBeCloseTo(3000, 6);
+    expect(repaired.meta.shells).toBe(1);
+    expect(repaired.repairs.find((record) => record.code === 'nonManifold')?.detail).toContain('touch along a line');
+  });
+
+  it('splits every pinched edge of a larger checkerboard, and leaves an ordinary stepped block alone', () => {
+    const checker = analyzeMesh(heightField(Array.from({ length: 4 }, (_, i) => Array.from({ length: 4 }, (_, j) => ((i + j) % 2 === 0 ? 10 : 5)))), 'checker-4x4');
+    expect(checker.meta.watertight).toBe(true);
+    expect(checker.meta.nonManifoldEdges).toBe(0);
+    expect(checker.meta.volume).toBeCloseTo(8 * 1000 + 8 * 500, 6);
+    const stepped = analyzeMesh(heightField([[10, 5], [5, 2]]), 'stepped');
+    expect(stepped.meta.watertight).toBe(true);
+    expect(stepped.repairs.some((record) => record.code === 'nonManifold')).toBe(false);
   });
 
   it('drops a fin: a triangle that stands on the edge of a closed part', () => {

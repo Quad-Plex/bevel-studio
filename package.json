@@ -1,7 +1,7 @@
 {
   "name": "bevel-studio",
   "private": true,
-  "version": "0.9.2",
+  "version": "0.10.0",
   "type": "module",
   "description": "Local-first STL bevel editor: mark edges, dial in a fillet, export a clean mesh.",
   "license": "MIT",

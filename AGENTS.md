@@ -18,8 +18,8 @@ npm test -- src/engine/bevel/kernel.test.ts   # one file
 npm run build        # typecheck, then vite build -> dist/
 npm run check        # typecheck + test
 npm run acceptance   # geometry release gate; exits non-zero on drift
-npm run stress       # random bevel cases; prints replayable failures
-npm run hostile      # damaged and awkward files through import + kernel (ONLY=comb,hollow to subset)
+npm run stress       # random bevel cases; prints replayable failures (SET=extra: the 76 shapes of tools/shapes-extra.ts)
+npm run hostile      # damaged and awkward files through import + kernel (ONLY=comb,hollow to subset; SET=extra|all adds tools/shapes-extra.ts, WRITE=dir WRITE_ALL=1 writes every result for a visual pass)
 npm run tauri -- dev # desktop shell against the dev server
 npm run desktop:linux    # portable AppImage -> dist-desktop/
 npm run desktop:windows  # portable .exe -> dist-desktop/ (cargo-xwin on Linux)

@@ -23,7 +23,10 @@ each import. A job whose epoch no longer matches is answered with
    signature, parses millimetres and welds vertices at 1e-4 mm.
 2. `src/engine/repair/` fixes winding, drops duplicate and degenerate faces (a face that comes
    back wound the other way cancels the one kept: an internal wall between two bodies),
-   pulls bodies that share an edge apart into shells of their own (`sheets.ts`), joins
+   pulls bodies that share an edge apart into shells of their own (`sheets.ts`; where the
+   two bodies are one surface, two blocks of a checkerboard of heights joined by the lower
+   ones, the edge becomes two that share one end and have a vertex each at the other, wherever
+   the fan of triangles round that end falls in two), joins
    T-junctions (a vertex lying on a neighbouring triangle's edge splits that triangle) and
    closes holes of up to 64 edges (`holes.ts`) *before* it splits the bow-tie vertices that
    are left, so a hole that pinches at a vertex is one vertex and not two at one place. A walk
@@ -120,7 +123,19 @@ either is given up (`lost`), not retried.
    with such a rim has a defect the kernel makes it again with the facet chain. A blend and its sweeps meet in a butt joint: each sweep ends on the
    plane through the ball centre perpendicular to its edge (`blendFrame`), and
    the blend is cut to the cell on the node's side of those planes, so the two
-   never overlap. When the ring plane lies past the end of a short edge (a facet
+   never overlap. The ball centres at a corner are the cone K of the face planes moved in by
+   the radius. Where those planes meet in one point every edge's ring plane goes through it;
+   where they do not (a cuboctahedron's alternating squares and triangles, a bipyramid's apex)
+   K has a ridge between two vertices and each edge's line of centres ends at the one that lies
+   on both of its faces (`BlendFrame.rings`, read with `ringAlong`). The ring plane can lie
+   behind the node, when a face slants away from the edge (the 90° edge of a truncated cube
+   ends on the triangle that cuts its corner off, 0.27 radii short of the ball); the sweep then
+   runs on past the node to it and is trimmed there, and was mitre-joined at the node before,
+   which left a thorn of the corner at every vertex. That is done only at a corner of three or
+   more selected edges none of which carries on the line of this one (`COS_CONTINUE`): where a
+   rim steps on through the node, the extension runs along the path of the next sweep. A K
+   vertex more than four radii from the apex (`RING_VERTEX_REACH`: nearly parallel faces, the
+   facets of a twisted bar) is not a ridge end and gives no ring point. When the ring plane lies past the end of a short edge (a facet
    of a curve) the chain's sweeps are trimmed at that plane all the same, on a
    later edge of the chain; mitre-trimmed at the node, the chain's lower arc was
    missing between the two planes and its tie-in ended in a flap. Where the clamp has ramped the radius by that plane, the sweep
@@ -155,8 +170,12 @@ either is given up (`lost`), not retried.
    the surface. Vertex blends are `region − (K ⊕
    ball)` with the convex polytopes built by plane enumeration and hulls (the
    search box grows until it holds the apex of a sharp spike); the ball's facets
-   are bent onto the corner's face normals so its great circles are the sweeps'
-   arc circles and the two surfaces meet vertex to vertex. A chain end's trim
+   are bent onto three of the corner's face normals so its great circles are those sweeps'
+   arc circles and the two surfaces meet vertex to vertex; at a corner of more faces the
+   tangent point of every face and the arc of every edge at its ring plane are added to the
+   hull as they are (all are points of K ⊕ ball), or the fourth face's tangent point and the
+   arcs outside the three fell between the sphere's vertices, a ledge a tenth of a radius wide
+   at 4 segments. A chain end's trim
    planes act only inside a tube that follows the chain's first edges from that
    end (`endRegion`), never in a cube around the node: the tube is no wider than the
    room the chain leaves itself where it doubles back (a slot's two inner edges, joined
@@ -175,7 +194,10 @@ either is given up (`lost`), not retried.
    is left out and the boolean redone. Temporaries are freed as soon as they are
    spent, since the garbage collector cannot see the WASM heap filling. The
    result is cleaned, welded and validated (a cavity's wall is a shell of negative
-   volume: the shells of a result are never united, or a hollow part's void would go);
+   volume: the shells of a result are never united, or a hollow part's void would go; a shell
+   the part did not have, recognised by its volume against the source's shells, and holding
+   under a tenth of the cube of the width asked for, is a loose fragment the cuts left floating
+   and is dropped, `LOOSE_FRAGMENT`);
    when it is not watertight or has
    crossing triangles (specks under 20 µm, and slivers lying within 30 µm of
    the surface they cross, are not counted), or triangles facing into the part (a thin

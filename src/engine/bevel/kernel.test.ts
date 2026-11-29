@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import Module from 'manifold-3d';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { parseStl } from '../io/stl';
 import { edgeKey, keyA, keyB, orderEdges } from '../topo/edgeOrder';
@@ -9,7 +10,7 @@ import { bevelMesh, initKernel, manifoldToMesh, meshToManifold, meshToStl } from
 import { countInsideFacing } from './insideFacing';
 import { buildBvh } from './bvh';
 import { planBevel } from './plan';
-import { arcPoints, section, sectionFrame } from './sweep';
+import { arcPoints, blendFrame, ringAlong, section, sectionFrame } from './sweep';
 import { buildTopology } from './topology';
 
 /**
@@ -552,9 +553,88 @@ const HOOK_BUDGET_MS =
     ? CONFIGURED_HOOK_BUDGET_MS
     : 2000;
 
+
+/** Convex hull of the points as a mesh, through a Manifold instance of the test's own. */
+let hullOf: (points: number[][]) => MeshData;
+/** A 14 mm square bar, 30 mm long, twisted 90° over the given number of slices. */
+let twistedBar: (slices: number) => MeshData;
+/** A 40 mm tube (outer radius 8, wall 1.4, 48 sides) with its ends cut by two parallel planes 30° off square. */
+let obliqueTube: () => MeshData;
+
+/**
+ * Largest distance (mm) of a result vertex from the surface a ball of `radius` rolls over a
+ * convex part: the part's face planes moved in by the radius bound K, and that surface is every
+ * point at exactly the radius from K. The ball is the one a rolling-ball bevel of every outside
+ * edge is meant to be, so a thorn of the original left standing, or a ledge where a corner's
+ * blend and a sweep meet off each other, shows as a vertex that far from where it belongs.
+ */
+function rollingBallDeviation(source: MeshData, result: MeshData, radius: number): number {
+  type V3 = [number, number, number];
+  const dot = (a: V3, b: V3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const planes: { n: V3; d: number }[] = [];
+  for (let t = 0; t < source.indices.length / 3; t++) {
+    const [a, b, c] = [0, 1, 2].map((k) => [0, 1, 2].map((j) => source.positions[source.indices[t * 3 + k] * 3 + j]) as V3);
+    const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    const v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    const m = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    const l = Math.hypot(m[0], m[1], m[2]);
+    const n: V3 = [m[0] / l, m[1] / l, m[2] / l];
+    const d = dot(n, a) - radius;
+    if (!planes.some((q) => dot(q.n, n) > 0.99999 && Math.abs(q.d - d) < 1e-4)) planes.push({ n, d });
+  }
+  // distance to { n·x <= d for every plane } by Dykstra's alternating projections
+  const distanceToK = (x: V3): number => {
+    let y: V3 = [x[0], x[1], x[2]];
+    const carry = planes.map((): V3 => [0, 0, 0]);
+    for (let round = 0; round < 400; round++) {
+      let moved = 0;
+      planes.forEach((plane, i) => {
+        const z: V3 = [y[0] + carry[i][0], y[1] + carry[i][1], y[2] + carry[i][2]];
+        const over = dot(plane.n, z) - plane.d;
+        const w: V3 = over > 0 ? [z[0] - over * plane.n[0], z[1] - over * plane.n[1], z[2] - over * plane.n[2]] : z;
+        carry[i] = [z[0] - w[0], z[1] - w[1], z[2] - w[2]];
+        moved += Math.abs(w[0] - y[0]) + Math.abs(w[1] - y[1]) + Math.abs(w[2] - y[2]);
+        y = w;
+      });
+      if (moved < 1e-10) break;
+    }
+    return Math.hypot(x[0] - y[0], x[1] - y[1], x[2] - y[2]);
+  };
+  let worst = 0;
+  for (let i = 0; i < result.positions.length; i += 3) {
+    worst = Math.max(worst, Math.abs(distanceToK([result.positions[i], result.positions[i + 1], result.positions[i + 2]]) - radius));
+  }
+  return worst;
+}
+
 describe('bevel kernel', () => {
   beforeAll(async () => {
     await initKernel();
+    const wasm = await Module();
+    wasm.setup();
+    hullOf = (points) => {
+      const hull = wasm.Manifold.hull(points as [number, number, number][]);
+      const out = hull.getMesh();
+      const positions = new Float32Array((out.vertProperties.length / out.numProp) * 3);
+      for (let i = 0; i < positions.length / 3; i++) for (let k = 0; k < 3; k++) positions[i * 3 + k] = out.vertProperties[i * out.numProp + k];
+      return { positions, indices: new Uint32Array(out.triVerts) };
+    };
+    obliqueTube = () => {
+      const { Manifold } = wasm;
+      const tube = Manifold.cylinder(40, 8, 8, 48).subtract(Manifold.cylinder(44, 6.6, 6.6, 48).translate([0, 0, -2]));
+      const cut = tube.intersect(Manifold.cube([60, 60, 30], false).translate([-30, -30, -15]).rotate([30, 0, 0]).translate([0, 0, 20]));
+      const out = cut.getMesh();
+      const positions = new Float32Array((out.vertProperties.length / out.numProp) * 3);
+      for (let i = 0; i < positions.length / 3; i++) for (let k = 0; k < 3; k++) positions[i * 3 + k] = out.vertProperties[i * out.numProp + k];
+      return { positions, indices: new Uint32Array(out.triVerts) };
+    };
+    twistedBar = (slices) => {
+      const bar = wasm.Manifold.extrude([[[-7, -7], [7, -7], [7, 7], [-7, 7]]], 30, slices, 90);
+      const out = bar.getMesh();
+      const positions = new Float32Array((out.vertProperties.length / out.numProp) * 3);
+      for (let i = 0; i < positions.length / 3; i++) for (let k = 0; k < 3; k++) positions[i * 3 + k] = out.vertProperties[i * out.numProp + k];
+      return { positions, indices: new Uint32Array(out.triVerts) };
+    };
   }, 60_000);
 
   it('rounds one cube edge at full length (7981.23 mm³)', () => {
@@ -1281,6 +1361,123 @@ describe('bevel kernel', () => {
       expect(result.warnings.some((w) => w.code === 'bevel.corner')).toBe(false);
       expect(nearestVertex(result.mesh, [0, 0, 40])).toBeGreaterThan(0.5);
     }
+  });
+
+  it('gives every edge at a corner its ring plane, also where the ball centres do not meet in one point (cuboctahedron)', () => {
+    // Vertex (8, 8, 0) of a cuboctahedron: two squares and two triangles around it. The
+    // four offset planes do not meet in one point (the triangles' normals lean 35° from the
+    // vertex axis, the squares' 45°), so the ball centres form a ridge between two points,
+    // and each edge's line of centres ends at the one that lies on both its faces. With one
+    // apex only, the fourth edge had no ring plane and its sweep stopped a hair short of the
+    // blend, a slab of the corner left standing.
+    const sq = Math.SQRT1_2;
+    const tri = 1 / Math.sqrt(3);
+    const planes = [
+      { n: [1, 0, 0] as [number, number, number], d: 8 },
+      { n: [0, 1, 0] as [number, number, number], d: 8 },
+      { n: [tri, tri, tri] as [number, number, number], d: 16 * tri },
+      { n: [tri, tri, -tri] as [number, number, number], d: 16 * tri },
+    ];
+    const node: [number, number, number] = [8, 8, 0];
+    const frame = blendFrame(planes, node, 1.75, false)!;
+    expect(frame).not.toBeNull();
+    const along = ([[0, -sq, sq], [0, -sq, -sq], [-sq, 0, sq], [-sq, 0, -sq]] as [number, number, number][]).map((d) => ringAlong(frame, node, d));
+    for (const offset of along) {
+      expect(offset).not.toBeNull();
+      expect(offset!).toBeGreaterThan(0);
+      expect(offset!).toBeCloseTo(along[0]!, 6);
+    }
+    // two distinct apexes: the ridge
+    const distinct = frame.rings.filter((r, i) => frame.rings.findIndex((o) => Math.hypot(o[0] - r[0], o[1] - r[1], o[2] - r[2]) < 1e-6) === i);
+    expect(distinct.length).toBe(2);
+  });
+
+  it('gives no ring point more than a ridge-length from the apex (nearly parallel faces, as on a twisted bar)', () => {
+    // Two faces 3° apart whose offset planes meet 4.1 radii from the corner: a K vertex that is
+    // not a ridge end. A ring plane there is a blend cell reaching far from the corner, and the
+    // twisted bar's 166-edge selection had a lump of the result 0.064 mm off its surface.
+    const t = (3 * Math.PI) / 180;
+    const planes = [
+      { n: [1, 0, 0] as [number, number, number], d: 0 },
+      { n: [0, 1, 0] as [number, number, number], d: 0 },
+      { n: [0, 0, 1] as [number, number, number], d: 0 },
+      { n: [-Math.sin(t), 0, Math.cos(t)] as [number, number, number], d: 0.27 },
+    ];
+    const frame = blendFrame(planes, [0, 0, 0], 1, false)!;
+    expect(frame).not.toBeNull();
+    for (const ring of frame.rings) expect(Math.hypot(ring[0] - frame.apex[0], ring[1] - frame.apex[1], ring[2] - frame.apex[2])).toBeLessThanOrEqual(4 + 1e-9);
+  });
+
+  it('follows the rolling ball over every corner of a convex polyhedron, at the default 4 segments (truncated cube, cuboctahedron, rhombic dodecahedron, bipyramid, antiprism)', () => {
+    // At a vertex of a truncated cube the 90° edge between two octagons ends on the triangle
+    // that cuts the corner off, and the ball touching all three faces lies 0.27 radii past the
+    // end of that edge. Its ring plane is behind the node, the sweep was mitre-joined at the
+    // node and stopped 0.36 mm short of the blend, and a thorn of the corner stood at every
+    // vertex (up to 0.7 mm, 41 % of the radius, off the ball's surface; the same at the
+    // vertices of a cuboctahedron and an antiprism). Where four or more faces meet, the blend's
+    // sphere is bent onto three of their normals only: the fourth face's tangent point and the
+    // arcs of the edges outside those three fell between its vertices, a ledge of a tenth of a
+    // radius (rhombic dodecahedron 11 %, bipyramid 9 %, cuboctahedron 10 %).
+    const k = Math.SQRT2 - 1;
+    const perms = (a: number, b: number, c: number): number[][] => {
+      const out = new Map<string, number[]>();
+      for (const t of [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]])
+        for (const sa of [-1, 1]) for (const sb of [-1, 1]) for (const sc of [-1, 1]) out.set([sa * t[0], sb * t[1], sc * t[2]].join(','), [sa * t[0], sb * t[1], sc * t[2]]);
+      return [...out.values()];
+    };
+    const ring = (n: number, z: number, turn: number): number[][] =>
+      Array.from({ length: n }, (_, i) => [10 * Math.cos(((i + turn) * 2 * Math.PI) / n), 10 * Math.sin(((i + turn) * 2 * Math.PI) / n), z]);
+    const cases: [string, number[][], number][] = [
+      ['truncated cube', perms(k * 10, 10, 10), 1.75],
+      ['cuboctahedron', perms(8, 8, 0), 1.75],
+      ['rhombic dodecahedron', [...perms(6, 6, 6), [12, 0, 0], [-12, 0, 0], [0, 12, 0], [0, -12, 0], [0, 0, 12], [0, 0, -12]], 1.75],
+      ['bipyramid', [...ring(6, 0, 0), [0, 0, 14], [0, 0, -14]], 1.4],
+      ['antiprism', [...ring(8, 0, 0), ...ring(8, 8, 0.5)], 1.4],
+    ];
+    for (const [name, points, width] of cases) {
+      const mesh = hullOf(points);
+      const table = buildTestEdgeTable(mesh);
+      const edges = convexAtLeast(table, 20);
+      const result = bevelMesh(mesh, edges, { ...PARAMS, width, segments: 4, clampOverlap: false });
+      expect(result.manifold, name).toBe(true);
+      expect(result.selfIntersections, name).toBe(0);
+      const radius = Math.max(...Array.from(result.appliedWidth));
+      expect(radius, name).toBeCloseTo(width, 2);
+      expect(rollingBallDeviation(mesh, result.mesh, radius), name).toBeLessThan(0.05 * radius);
+    }
+  });
+
+  it('leaves no loose fragment of the part floating in the result (a twisted bar, some of its creases selected)', () => {
+    // The faces of a twisted bar are warped quads, two triangles each, so every slice has creases
+    // of 20° and more between them. Bevelling a share of them (inside and outside) leaves thin
+    // laminae and lumps of the part between the cutters, detached: five shells of a bar, four of
+    // them a thousandth of a cubic millimetre, which went into the file as they were.
+    const bar = twistedBar(6);
+    const table = buildTestEdgeTable(bar);
+    const sharp = Array.from({ length: table.count }, (_, e) => e).filter((e) => table.dihedral[e] >= 20 && table.convex[e] !== 2);
+    const chosen = Uint32Array.from(sharp.filter((_, i) => i % 5 < 2));
+    for (const width of [0.7, 1.4]) {
+      const result = bevelMesh(bar, chosen, { ...PARAMS, width, clampOverlap: true });
+      expect(result.manifold, `width ${width}`).toBe(true);
+      expect(result.shells, `width ${width}`).toBe(1);
+      expect(result.warnings.some((w) => w.code === 'bevel.shells'), `width ${width}`).toBe(false);
+    }
+  });
+
+  it('does not run a sweep on past a corner where a rim carries on through it (a thin tube cut at 30°)', () => {
+    // Each rim node of the tube is a corner of three selected edges: the flat end, the slanted
+    // cut and the wall, with a 30° crease. The ball centre lies 0.5 to 0.75 radii behind the
+    // node, and the rim turns only 25° there: extending the sweeps on past it ran each along
+    // the path of the next, and eight of them left 139 slivers and a crossing in a 1.4 mm wall
+    // that no retry cleared (export blocked). The mitre it had before is what the corner wants.
+    // as the app takes a file in: written as an STL, parsed, repaired and analysed
+    const part = analyzeParsedStl(parseStl(meshToStl(obliqueTube()), 1e-4), 'tube');
+    const edges: number[] = [];
+    for (let e = 0; e < part.edges.count; e++) if (part.edges.dihedral[e] >= 20 && part.edges.flags[e] & EDGE_CONVEX) edges.push(e);
+    expect(edges.length).toBe(200);
+    const result = bevelMesh(part.mesh, Uint32Array.from(edges), { ...DEFAULT_BEVEL, width: 0.07, segments: 4, profile: 0.5, clampOverlap: true }, part.edges.maxWidth);
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
   });
 
   it('keeps the corner ball inside a small part (tetrahedron, width above its inscribed radius)', () => {

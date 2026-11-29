@@ -6,6 +6,94 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-11-29
+
+A second survey, on 76 shapes the first two did not have (polyhedra with other vertex
+valences, twisted and tapered extrusions, T-slot and nut and flange and shafts, tangent and
+nearly touching bodies, parts that already carry fillets, thin hinges and sieves), found
+two defects of the bevel that no export check sees (thorns and ledges at corners), a file
+that could not be bevelled at all, and loose lumps in some results. All are fixed. The
+reference hook keeps its volumes (`npm run acceptance`: 12 828.21 and 12 842.84 mm³, the
+same triangles) and `npm run stress` (30 seeds per shape, Auto-limit on, 1 170 runs) still has
+0 failing. `npm run hostile` on the first set (1 350 runs): flagged 266 → 256, the intake
+the same. On the new set (1 695 runs): flagged 503 → 502 in the metrics, with every hard
+failure the same or gone but one zero-area triangle (below); the thorns and ledges are what
+the checks of watertightness and volume cannot see, and are measured against the ideal
+rolling-ball surface instead (below).
+
+### Fixed
+
+- Bevel: a thorn of the original corner stood at every vertex of a truncated cube (all edges,
+  1.75 mm, the default 4 segments), up to 0.7 mm off the ball's surface; the same at a
+  cuboctahedron and an antiprism. The result was watertight, crossed nothing and lost no
+  volume, so the checks passed it. At such a vertex the 90° edge between two octagons ends
+  on the triangle that cuts the corner off, and the ball touching all three faces lies 0.27
+  radii past the end of that edge, so the plane where the corner's blend takes over is behind
+  the node. The sweep was mitre-joined at the node and stopped 0.36 mm short of the blend; it now
+  runs on to that plane and is trimmed there (at corners of three or more selected edges, none
+  of which carries on the line of the one extended: a thin tube cut at 30° crossed itself in its
+  wall when its rim nodes were extended, and keeps its mitres). In the app the truncated cube has smooth corners
+  and 1 438 triangles (it had 1 756).
+- Bevel: a ledge a tenth of a radius wide at corners of four or more faces. A corner whose
+  faces' offset planes do not meet in one point (a cuboctahedron's squares and triangles, a
+  rhombic dodecahedron, the apex of a hexagonal bipyramid) has a ridge of ball centres, and only
+  one of its ends was used for the plane where each edge's sweep ends, so the fourth edge was
+  mitre-joined and left a slab standing beside the blend (an end of the ridge more than four radii
+  from the corner is nearly-parallel faces, not a ridge: a twisted bar's facets); and the blend's sphere, bent onto
+  three of the faces' normals, had no vertex at the fourth face's tangent point or on the other
+  edges' arcs. Each edge now has its own ring point and the hull of the blend carries every
+  face's tangent point and every edge's arc. Distance of the result from the ideal
+  rolling-ball surface, worst vertex, as a share of the radius, at 4 segments: truncated cube
+  41 % → 1.9 %, cuboctahedron 41 % → 3.6 %, antiprism 48 % → 1.8 %, rhombic dodecahedron
+  11 % → 0.9 %, bipyramid 9 % → 1.1 % (dodecahedron and soccer ball unchanged, 1.1 and 0.5 %);
+  at 12 segments all are within 0.2 %.
+- A file whose solid touches itself along an edge was refused as "not watertight": two tall
+  blocks of a checkerboard of heights (or of a voxel sculpture) meet along one vertical line, with
+  four triangles on that edge, and the lower blocks join them into one surface, so there was
+  nothing to pull apart as separate bodies. The edge becomes two edges that share the vertex at
+  the lower end and have a vertex each at the upper one, where the fan of triangles falls in
+  two; nothing moves. The Inspector says "split 1 edge where two parts of the solid touch
+  along a line". A 2 × 2 checkerboard (3 000 mm³) bevels at 0.7 mm to −0.97 %.
+- Bevel: loose fragments of the part floated in the result. Bevelling some of a twisted bar's
+  creases (inside and outside, 36 edges of a 6-slice bar at 0.7 mm: five shells; all 376 edges of a
+  30-slice one: 225) leaves thin laminae and lumps between the cutters, detached, a thousandth
+  of a cubic millimetre each, and they went into the file. The Inspector said "The result has 225
+  separate shells". A shell the part did not have (told from its own by volume) and smaller than a
+  tenth of the cube of the width is now dropped, and the notes say "Removed N loose
+  fragments the cuts left detached from the part". Shells of the source, however small, stay.
+- Cost: results at corners of four or more faces have more triangles for the exact blend
+  (an octahedron at 1.5 mm, 4 segments: 366 → 454; an icosahedron 1 140 → 1 458; a cube, a
+  tetrahedron and the hook: unchanged).
+
+### Added
+
+- `tools/shapes-extra.ts`: the 76 shapes, shared by `npm run hostile` and `npm run stress` with
+  `SET=extra` (or `SET=all`); `hostile` also selects the shallow creases of faceted curves
+  (`creases`), and `WRITE_ALL=1` writes every result for a visual pass.
+
+### Known issues
+
+- At a corner where four outside and four inside edges meet (the inner vertices of a stella
+  octangula) the sweeps are still mitred, and thin fins stand along the valleys.
+- Two bodies that rest exactly tangent on one another (a rod on a plate, touching along a line)
+  can raise "1 triangle of the result face into the part": the ray test starts a few microns in
+  front of a facet at the contact, inside the other body. Only a warning, export is not blocked.
+- Below about 0.05 mm of width a few zero-area triangles can remain (a 0.02 mm bevel on a
+  0.4 mm web), and one 195 mm long collinear triangle on a 200 mm bar, and one in the 80 000
+  triangles of a coil strip with all its 1 452 edges selected: the cleanup refuses a collapse
+  that would take more volume than the bevel itself has, and a flip that leaves a triangle
+  thinner than single precision holds.
+- A rod resting exactly tangent on a plate, or sunk 0.02 mm into it, with a selection that
+  includes the contact: 5 of 30 stress runs (3 self-intersecting, 2 with an inward-facing
+  triangle), the same as in 0.9.2; the app's narrower-width retry rescues them.
+- A cylinder cut at 35° (an elliptical rim whose dihedral turns acute at one point) has a step
+  of 0.2 mm in a 1 mm bevel at that point. It is the same in 0.9.2.
+- A shell the cuts leave behind that is larger than a tenth of the cube of the width is kept and
+  reported ("The result has N separate shells"); a tapered twisted triangle with all its inside
+  and outside edges selected at 0.2 mm still has seven.
+- A selection of hundreds of edges on a twisted or coiled part is slow (a twisted square bar's
+  376 edges, 11 s; a coil strip's 1 452, 35 s).
+
 ## [0.9.2] — 2026-11-29
 
 A survey of the bevel on shapes the stress harness does not cover (hairpin slots, combs,
@@ -726,6 +814,7 @@ First working release.
 - Pointer picking on million-triangle meshes is linear and slow.
 - Concave edges are rejected by design.
 
+[0.10.0]: https://github.com/Quad-Plex/bevel-studio/releases/tag/v0.10.0
 [0.9.2]: https://github.com/Quad-Plex/bevel-studio/releases/tag/v0.9.2
 [0.9.1]: https://github.com/Quad-Plex/bevel-studio/releases/tag/v0.9.1
 [0.9.0]: https://github.com/Quad-Plex/bevel-studio/releases/tag/v0.9.0

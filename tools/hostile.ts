@@ -16,7 +16,8 @@
  *   npx tsx tools/hostile.ts                       everything
  *   ONLY=gear,tee npx tsx tools/hostile.ts         a subset (substring match)
  *   WIDTHS=0.5,1,1.5                               widths to try, as multiples of each shape's scale (default 0.1,0.35,0.9)
- *   WRITE=dir                                      write source and result STLs of every flagged run
+ *   SET=extra|all                                  the second shape set (tools/shapes-extra.ts) alone, or with the first
+ *   WRITE=dir                                      write source and result STLs of every flagged run (WRITE_ALL=1: of every run)
  *   VERBOSE=1                                      print every run, not just the flagged ones
  *   NOSLIVERS=1                                    keep the sliver triangles the cuts leave (the cleanup is the default)
  *   JSON=file                                      machine-readable results
@@ -30,6 +31,7 @@ import { analyzeMesh, analyzeParsedStl } from '../src/engine/analyze';
 import { initKernel, bevelMesh, mergeShells, meshToStl } from '../src/engine/bevel/kernel';
 import { countInsideFacing } from '../src/engine/bevel/insideFacing';
 import { DEFAULT_BEVEL, EDGE_CONCAVE, EDGE_CONVEX, type MeshData } from '../src/engine/types';
+import { extraShapes } from './shapes-extra';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -253,6 +255,8 @@ interface Shape {
   soup: () => Soup;
   /** also try inside edges / the mixed selection */
   note?: string;
+  /** also select the shallow creases between facets, which a person does on a faceted curve */
+  creases?: boolean;
 }
 
 const m = (build: () => M) => () => soupOf(build());
@@ -373,6 +377,13 @@ const SHAPES: Shape[] = [
   { name: 'cup', scale: 1.2, soup: m(() => Manifold.revolve([[[0, 0], [14, 0], [16, 20], [14.8, 20], [13, 1.2], [0, 1.2]]], 64)) },
   { name: 'vase-facets', scale: 3, soup: m(() => Manifold.revolve([[[0, 0], [8, 0], [10, 6], [11, 14], [8, 22], [4, 28], [4.5, 34], [0, 34]]], 96)) },
 ];
+
+const SET = process.env.SET ?? 'base';
+if (SET !== 'base') {
+  const extra: Shape[] = extraShapes(wasm).map((x) => ({ name: x.name, scale: x.scale, creases: x.creases, soup: m(x.build) }));
+  if (SET === 'extra') SHAPES.length = 0;
+  SHAPES.push(...extra);
+}
 
 // --- damage operators ---------------------------------------------------------------
 
@@ -628,7 +639,7 @@ function strayCreases(mesh: MeshData, features: [V3, V3][], thresholdDeg: number
 
 interface Selection { kind: string; ids: number[] }
 
-function selections(a: Analyzed): Selection[] {
+function selections(a: Analyzed, creases = false): Selection[] {
   const e = a.edges;
   const convex: number[] = [];
   const concave: number[] = [];
@@ -649,6 +660,12 @@ function selections(a: Analyzed): Selection[] {
   const r = rng(convex.length * 31 + concave.length);
   const subset = [...convex, ...concave].filter(() => r() < 0.4);
   if (subset.length) out.push({ kind: 'subset', ids: subset });
+  if (creases) {
+    // every outside edge that turns at all, the shallow facet creases included
+    const shallow: number[] = [];
+    for (let i = 0; i < e.count; i++) if (e.dihedral[i] >= 6 && e.flags[i] & EDGE_CONVEX) shallow.push(i);
+    if (shallow.length > convex.length) out.push({ kind: 'creases', ids: shallow });
+  }
   return out;
 }
 
@@ -700,7 +717,7 @@ function widthsFor(scale: number): number[] {
   return fractions.map((k) => +(k * scale).toFixed(4));
 }
 
-function survey(name: string, scale: number, a: Analyzed, intactVolume: number | null) {
+function survey(name: string, scale: number, a: Analyzed, intactVolume: number | null, creases = false) {
   const intake: string[] = [];
   if (!a.meta.watertight) intake.push(`NOT-WATERTIGHT(b=${a.meta.boundaryEdges},nm=${a.meta.nonManifoldEdges})`);
   if (intactVolume !== null && Math.abs(a.meta.volume - intactVolume) > 0.02 * Math.abs(intactVolume) + 1e-3) intake.push(`REPAIR-VOLUME(${a.meta.volume.toFixed(3)} vs ${intactVolume.toFixed(3)})`);
@@ -713,7 +730,7 @@ function survey(name: string, scale: number, a: Analyzed, intactVolume: number |
   const featureAll: [V3, V3][] = [];
   for (let i = 0; i < e.count; i++) if (e.dihedral[i] >= 20 && (e.flags[i] & (EDGE_CONVEX | EDGE_CONCAVE))) featureAll.push([[e.position[i * 6], e.position[i * 6 + 1], e.position[i * 6 + 2]], [e.position[i * 6 + 3], e.position[i * 6 + 4], e.position[i * 6 + 5]]]);
 
-  for (const sel of selections(a)) {
+  for (const sel of selections(a, creases)) {
     let lastVolumeRemoved = -1;
     for (const width of widthsFor(scale)) {
       const segments = 4;
@@ -786,7 +803,7 @@ function survey(name: string, scale: number, a: Analyzed, intactVolume: number |
       if (bad.length || process.env.VERBOSE) {
         console.log(`${bad.length ? 'FLAG' : 'ok  '} ${name.padEnd(22)} ${sel.kind.padEnd(7)} n=${String(sel.ids.length).padStart(3)} w=${String(width).padEnd(6)} ${String(a.meta.triangles).padStart(5)}→${String(row.trisOut).padStart(6)} tri ${ms.toFixed(0).padStart(5)} ms  ${flags.join(' ')}`);
       }
-      if (writeDir && bad.length) {
+      if (writeDir && (bad.length || process.env.WRITE_ALL)) {
         const tag = `${name}_${sel.kind}_w${width}`.replace(/[^\w.~-]/g, '_');
         writeFileSync(resolve(writeDir, `${tag}.src.stl`), Buffer.from(meshToStl(a.mesh)));
         writeFileSync(resolve(writeDir, `${tag}.out.stl`), Buffer.from(meshToStl(r.mesh)));
@@ -800,7 +817,7 @@ for (const s of SHAPES) {
   if (only && !only.some((o) => s.name.includes(o))) continue;
   const soup = s.soup();
   const a = ingest(s.name, soup);
-  if (a) survey(s.name, s.scale, a, null);
+  if (a) survey(s.name, s.scale, a, null, s.creases);
 }
 for (const d of damaged) {
   if (only && !only.some((o) => d.name.includes(o))) continue;

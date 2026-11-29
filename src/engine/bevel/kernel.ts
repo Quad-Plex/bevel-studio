@@ -134,6 +134,11 @@ export interface BevelKernelOptions {
  * (see `crossingsChecked`).
  */
 export const CHECK_MAX_TRIANGLES = 20_000;
+/**
+ * A shell the cuts leave that the part did not have is a loose fragment when it holds less than this
+ * share of the cube of the width asked for (a cube of 0.46 widths on a side).
+ */
+const LOOSE_FRAGMENT = 0.1;
 
 /**
  * The slivers of a result are only taken out of ones of up to this many triangles: it is a
@@ -190,6 +195,8 @@ interface CachedMesh {
   baseStatus: ErrorStatus;
   baseVolume: number;
   baseShells: number | null;
+  /** the volume of each shell of the source, to tell a shell the part had from a fragment the cuts left */
+  baseShellVolumes: number[] | null;
   /** the convex hull of the part (its bounding box when it has very many vertices), a hair larger */
   hull: Manifold | null;
 }
@@ -203,7 +210,7 @@ function topologyFor(mesh: MeshData): CachedMesh {
   const base = meshToManifold(mesh, BASE_FACE_ID);
   const baseStatus = safeStatus(base);
   const baseVolume = safeVolume(base);
-  const entry: CachedMesh = { topo, bvh: null, base, baseStatus, baseVolume, baseShells: null, hull: null };
+  const entry: CachedMesh = { topo, bvh: null, base, baseStatus, baseVolume, baseShells: null, baseShellVolumes: null, hull: null };
   cache.set(mesh, entry);
   return entry;
 }
@@ -270,12 +277,29 @@ function hullFor(cached: CachedMesh, mesh: MeshData, instance: ManifoldToplevel)
 function baseShells(cached: CachedMesh): number {
   if (cached.baseShells === null) {
     try {
-      cached.baseShells = cached.base.decompose().length;
+      const parts = cached.base.decompose();
+      cached.baseShells = parts.length;
+      cached.baseShellVolumes = parts.map((part) => safeVolume(part));
+      for (const part of parts) free(part);
     } catch {
       cached.baseShells = 1;
+      cached.baseShellVolumes = [];
     }
   }
   return cached.baseShells;
+}
+
+/**
+ * Loose fragments of a result: shells of positive volume under `volume` that the source did not
+ * have. A cutter that leaves a thin lamina of the part between two others, or a lump the cuts
+ * have all but surrounded, leaves it floating (a twisted bar's helical creases, selected as
+ * sharp edges: a few hundred lumps of a thousandth of a cubic millimetre, loose in the file).
+ * The cuts meant to take that material off the part anyway.
+ */
+interface Debris {
+  volume: number;
+  /** the volumes of the source's shells; asked for only when a result has more than one shell */
+  source: () => number[];
 }
 
 // --- helpers ----------------------------------------------------------------
@@ -648,11 +672,11 @@ interface Attempt extends CleanupResult {
 }
 
 /** Drop zero-volume fragments, weld at 1e-3 and rebuild the Manifold. */
-function cleanup(raw: Manifold, baseVolume: number, instance: ManifoldToplevel, stitchStep = 0, tidy = true): CleanupResult {
+function cleanup(raw: Manifold, baseVolume: number, instance: ManifoldToplevel, stitchStep = 0, tidy = true, debris: Debris | null = null): CleanupResult {
   const parts = raw.decompose();
   // Every handle made here that the result does not carry is released when this
   // returns: they are WASM allocations the garbage collector cannot see.
-  const result = cleanupParts(raw, parts, baseVolume, instance, stitchStep, tidy);
+  const result = cleanupParts(raw, parts, baseVolume, instance, stitchStep, tidy, debris);
   for (const part of parts) if (part !== result.manifold) free(part);
   return result;
 }
@@ -664,11 +688,19 @@ function cleanupParts(
   instance: ManifoldToplevel,
   stitchStep: number,
   tidy: boolean,
+  debris: Debris | null,
 ): CleanupResult {
   const eps = Math.max(1e-9, Math.abs(baseVolume) * 1e-9);
   const keep: Manifold[] = [];
+  const loose = (volume: number): boolean =>
+    debris !== null &&
+    parts.length > 1 &&
+    volume > 0 &&
+    volume < debris.volume &&
+    !debris.source().some((own) => Math.abs(own - volume) <= 1e-4 * Math.max(own, volume) + 1e-9);
   for (const part of parts) {
-    if (Math.abs(safeVolume(part)) > eps) keep.push(part);
+    const volume = safeVolume(part);
+    if (Math.abs(volume) > eps && !loose(volume)) keep.push(part);
   }
 
   let out: Manifold;
@@ -1077,6 +1109,7 @@ function bevelOnce(
             sphereSegments,
             inset,
             BAND,
+            segments,
           )?.solid ?? null;
       } catch {
         solid = null;
@@ -1241,7 +1274,13 @@ function bevelOnce(
 
     let cleaned: CleanupResult;
     try {
-      cleaned = cleanup(raw, volumeBefore, instance, stitchStep, options.slivers !== false);
+      cleaned = cleanup(raw, volumeBefore, instance, stitchStep, options.slivers !== false, {
+        volume: LOOSE_FRAGMENT * requested ** 3,
+        source: () => {
+          baseShells(cached);
+          return cached.baseShellVolumes ?? [];
+        },
+      });
     } catch (error) {
       let rawMesh: MeshData;
       try {
@@ -1429,7 +1468,7 @@ function bevelOnce(
     warnings.push({
       code: 'bevel.fragments',
       severity: 'info',
-      message: `Removed ${chosen.droppedComponents} zero-volume fragment${chosen.droppedComponents === 1 ? '' : 's'} left by the boolean.`,
+      message: `Removed ${chosen.droppedComponents} loose fragment${chosen.droppedComponents === 1 ? '' : 's'} the cuts left detached from the part.`,
     });
   }
   if (chosen.error) {

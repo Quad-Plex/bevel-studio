@@ -3,7 +3,7 @@ import { dropDegenerate, weld } from '../io/stl';
 import { buildTopology, type MeshTopology } from '../topo/topology';
 import { UnionFind } from '../topo/unionFind';
 import { MAX_HOLE_EDGES, fillHoles } from './holes';
-import { separateSheets } from './sheets';
+import { separatePinches, separateSheets } from './sheets';
 import { containingShells } from './nesting';
 
 export const WELD_TOLERANCE = 1e-4;
@@ -45,6 +45,8 @@ export interface RepairStats {
   tJunctions: number;
   /** edges shared by the triangles of several bodies, made one edge per body */
   separatedEdges: number;
+  /** edges of one solid where two parts of it touch along a line, each given an edge of its own */
+  pinchedEdges: number;
 }
 
 export interface RepairResult {
@@ -164,6 +166,7 @@ function repairOnce(input: MeshData, weldTolerance: number, collapseThinSlivers:
     weldTolerance: WELD_TOLERANCE,
     tJunctions: 0,
     separatedEdges: 0,
+    pinchedEdges: 0,
   };
 
   // R1 — weld at 1e-4 mm. parseStl already does this, so on its output this is
@@ -207,6 +210,14 @@ function repairOnce(input: MeshData, weldTolerance: number, collapseThinSlivers:
   if (sheets.separated > 0) {
     mesh = sheets.mesh;
     stats.separatedEdges = sheets.separated;
+    topology = buildTopology(mesh);
+  }
+  // R3c — parts of one solid that touch along a line (two blocks of a checkerboard)
+  for (let pass = 0; pass < 12; pass++) {
+    const pinches = separatePinches(mesh, topology);
+    if (pinches.separated === 0) break;
+    mesh = pinches.mesh;
+    stats.pinchedEdges += pinches.separated;
     topology = buildTopology(mesh);
   }
 
@@ -335,13 +346,14 @@ function buildRepairRecords(stats: RepairStats): RepairRecord[] {
       detail: `fixed ${stats.flippedTriangles} flipped triangles`,
     });
   }
-  if (stats.splitVertices > 0 || stats.separatedEdges > 0) {
+  if (stats.splitVertices > 0 || stats.separatedEdges > 0 || stats.pinchedEdges > 0) {
     const parts: string[] = [];
     if (stats.separatedEdges > 0) parts.push(`pulled the bodies apart along ${stats.separatedEdges} edge${stats.separatedEdges === 1 ? '' : 's'} they shared`);
+    if (stats.pinchedEdges > 0) parts.push(`split ${stats.pinchedEdges} edge${stats.pinchedEdges === 1 ? '' : 's'} where two parts of the solid touch along a line`);
     if (stats.splitVertices > 0) parts.push(`split ${stats.splitVertices} non-manifold vertices`);
     records.push({
       code: 'nonManifold',
-      count: stats.splitVertices + stats.separatedEdges,
+      count: stats.splitVertices + stats.separatedEdges + stats.pinchedEdges,
       detail: parts.join(' and '),
     });
   }

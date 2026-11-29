@@ -876,12 +876,35 @@ export interface BlendResult {
  * touches every face, `edges` are the unit directions in which the centres of
  * the edge fillets run away from it (one per beveled edge at the corner, along
  * the edge itself). The sphere of the blend meets each edge's cylinder in the
- * plane through `apex` perpendicular to that direction, so that plane is where
- * a sweep ends and the blend begins.
+ * plane through that edge's ring point, perpendicular to its direction, so
+ * that plane is where a sweep ends and the blend begins.
+ *
+ * At a corner whose faces all touch the ball at one point (a cube's, a regular
+ * polyhedron's) every ring point is the apex. At one whose offset planes do not
+ * meet in a single point (a cuboctahedron's alternating squares and triangles,
+ * a prism's corner with unequal faces) the ball's centres form a short ridge
+ * between two such points, and each edge's line of centres ends at the one of
+ * them that lies on both of its faces: `rings[i]` belongs to `edges[i]`.
  */
+/** A K vertex farther than this many radii from the apex is not a ridge end, and gives no ring point. */
+const RING_VERTEX_REACH = 4;
+
 export interface BlendFrame {
   apex: Vec3;
   edges: Vec3[];
+  rings: Vec3[];
+}
+
+/**
+ * How far from `from`, along `dir`, the ring plane of the edge running that way
+ * lies (negative when the ball's centre is past the edge's end); null when no
+ * edge of the frame runs that way.
+ */
+export function ringAlong(frame: BlendFrame, from: Vec3, dir: Vec3): number | null {
+  for (let i = 0; i < frame.edges.length; i++) {
+    if (dot(frame.edges[i], dir) > 0.97) return dot(sub(frame.rings[i], from), dir);
+  }
+  return null;
 }
 
 export function blendFrame(
@@ -896,42 +919,57 @@ export function blendFrame(
     n: mul(plane.n, sign),
     d: sign * plane.d - radius,
   }));
-  // The apex of a sharp spike lies r / sin(half the tip angle) from the corner,
-  // so the search box grows until it holds it with room to spare.
-  let apex: Vec3 | null = null;
-  for (let H = 12 * radius; H <= 800 * radius && !apex; H *= 4) {
-    let best = Infinity;
-    let nearest: Vec3 | null = null;
-    for (const v of polytopeVertices(inner, p, H)) {
-      const distance = len(sub(v, p));
-      if (distance < best) {
-        best = distance;
-        nearest = v;
+  // The vertices of K, the cone of ball centres: every triple of planes that meets
+  // inside all of them. The apex of a sharp spike lies r / sin(half the tip angle)
+  // from the corner, so the nearest vertex is accepted up to 384 radii away.
+  const scale = Math.max(1, 12 * radius);
+  const tolInside = 1e-7 * scale;
+  const vertices: Vec3[] = [];
+  for (let i = 0; i < inner.length; i++) {
+    for (let j = i + 1; j < inner.length; j++) {
+      for (let k = j + 1; k < inner.length; k++) {
+        const x = solve3([inner[i].n, inner[j].n, inner[k].n], [inner[i].d, inner[j].d, inner[k].d]);
+        if (!x) continue;
+        if (inner.some((plane) => dot(plane.n, x) > plane.d + tolInside)) continue;
+        if (vertices.some((y) => Math.abs(y[0] - x[0]) + Math.abs(y[1] - x[1]) + Math.abs(y[2] - x[2]) < tolInside)) continue;
+        vertices.push(x);
       }
     }
-    if (nearest && best < H * 0.5) apex = nearest;
   }
-  if (!apex) return null;
+  vertices.sort((a, b) => len(sub(a, p)) - len(sub(b, p)));
+  const apex = vertices[0];
+  if (!apex || !(len(sub(apex, p)) < 384 * radius)) return null;
 
   const tol = 1e-5 * Math.max(1, radius);
-  const active = inner.filter((plane) => Math.abs(dot(plane.n, apex!) - plane.d) < tol);
   const edges: Vec3[] = [];
-  for (let i = 0; i < active.length; i++) {
-    for (let j = i + 1; j < active.length; j++) {
-      const axis = cross(active[i].n, active[j].n);
-      const l = len(axis);
-      if (l < 1e-6) continue;
-      const along = mul(axis, 1 / l);
-      for (const candidate of [along, mul(along, -1)]) {
-        // a direction that stays inside K: no active plane faces it
-        if (active.every((plane) => dot(plane.n, candidate) <= 1e-6)) {
-          if (!edges.some((e) => dot(e, candidate) > 1 - 1e-6)) edges.push(candidate);
-          break;
+  const rings: Vec3[] = [];
+  for (const vertex of vertices) {
+    // A ridge of ball centres is a radius or two long. A vertex of K much farther from the
+    // apex belongs to faces that are nearly parallel (the facets of a twisted bar, 3° apart):
+    // their planes meet far off, and a ring plane there is a cell that reaches far from the corner.
+    if (len(sub(vertex, apex)) > RING_VERTEX_REACH * radius) break;
+    const active = inner.filter((plane) => Math.abs(dot(plane.n, vertex) - plane.d) < tol);
+    for (let i = 0; i < active.length; i++) {
+      for (let j = i + 1; j < active.length; j++) {
+        const axis = cross(active[i].n, active[j].n);
+        const l = len(axis);
+        if (l < 1e-6) continue;
+        const along = mul(axis, 1 / l);
+        for (const candidate of [along, mul(along, -1)]) {
+          // a direction in which K goes on for ever: no plane of K faces it. One that
+          // leaves K again (the ridge between two vertices) is not an edge's line.
+          if (inner.every((plane) => dot(plane.n, candidate) <= 1e-6)) {
+            if (!edges.some((e) => dot(e, candidate) > 1 - 1e-6)) {
+              edges.push(candidate);
+              rings.push(vertex);
+            }
+            break;
+          }
         }
       }
     }
   }
-  return { apex, edges };
+  return { apex, edges, rings };
 }
 
 /**
@@ -948,6 +986,7 @@ export function buildVertexBlend(
   sphereSegments: number,
   inset = 0,
   band = 0,
+  arcSegments = Math.max(1, Math.round(sphereSegments / 4)),
 ): BlendResult | null {
   if (planes.length < 3 || !(radius > 1e-6)) return null;
   const r = radius;
@@ -996,7 +1035,47 @@ export function buildVertexBlend(
   // (for any dihedral, not only 90°), and the two surfaces meet vertex to vertex
   // instead of interleaving: unbent, a model that is not axis-aligned got
   // hundreds of sliver triangles at every corner.
-  const sv = alignToFaces(spherePoints(wasm, R, segs), flipped);
+  const aligned = alignToFaces(spherePoints(wasm, R, segs), flipped);
+  // (with no frame the points are the cached sphere itself: it must not be added to)
+  const sv = aligned.frame ? aligned.points : aligned.points.slice();
+  const bent = (n: Vec3) => aligned.frame !== null && aligned.frame.some((f) => dot(f, n) > 1 - 1e-9);
+  // The sphere is bent onto three of the corner's face normals, so only the arcs between
+  // those three faces have their vertices on it. At a corner of four or more faces the
+  // fourth face's tangent point fell between two of its vertices (the hull cut a few
+  // per cent of the radius inside the face there), and an edge outside the three met the
+  // blend a little off its own arc: a ledge a tenth of a radius wide at the default
+  // 4 segments. Both are points of K ⊕ ball itself, so they are added to it as they are:
+  // the tangent point of every face, and each edge's own arc at its ring plane.
+  if (flipped.length > 3) {
+    for (const plane of flipped) if (!bent(plane.n)) sv.push(mul(plane.n, R));
+    if (frame) {
+      const tolRing = 1e-5 * Math.max(1, r);
+      frame.edges.forEach((e, i) => {
+        const ring = frame.rings[i];
+        const adjacent = flipped.filter(
+          (plane) => Math.abs(dot(plane.n, e)) < 1e-4 && Math.abs(dot(plane.n, ring) - (plane.d - r)) < tolRing,
+        );
+        if (adjacent.length < 2) return;
+        // the two faces whose normals are furthest apart bound the edge's arc
+        let a = adjacent[0].n;
+        let b = adjacent[1].n;
+        for (let u = 0; u < adjacent.length; u++) {
+          for (let w = u + 1; w < adjacent.length; w++) {
+            if (dot(adjacent[u].n, adjacent[w].n) < dot(a, b)) {
+              a = adjacent[u].n;
+              b = adjacent[w].n;
+            }
+          }
+        }
+        // the arc between two of the three normals the sphere is bent onto is on it already
+        if (bent(a) && bent(b)) return;
+        for (let j = 0; j <= arcSegments; j++) {
+          const phi = (Math.PI / 2) * (j / arcSegments);
+          sv.push(mul(unit(add(mul(a, Math.cos(phi)), mul(b, Math.sin(phi)))), R));
+        }
+      });
+    }
+  }
   const points: Vec3[] = [];
   for (const v of kv) {
     for (const s of sv) points.push([v[0] + s[0], v[1] + s[1], v[2] + s[2]]);
@@ -1015,7 +1094,7 @@ export function buildVertexBlend(
   // left uncut, as a pillar beside the blend.
   const cell: Plane[] = flipped.map((plane) => ({ n: plane.n, d: plane.d + eps }));
   if (frame) {
-    for (const e of frame.edges) cell.push({ n: e, d: dot(e, frame.apex) });
+    frame.edges.forEach((e, i) => cell.push({ n: e, d: dot(e, frame.rings[i]) }));
   } else {
     for (const plane of flipped) {
       cell.push({ n: mul(plane.n, -1), d: -(plane.d - r - margin) });
@@ -1041,7 +1120,7 @@ export function buildVertexBlend(
  * when they are not 90° apart. Returns the points unchanged when no three normals
  * give a usable frame.
  */
-function alignToFaces(points: Vec3[], planes: Plane[]): Vec3[] {
+function alignToFaces(points: Vec3[], planes: Plane[]): { points: Vec3[]; frame: [Vec3, Vec3, Vec3] | null } {
   let best = 0.15; // |det| of a poor frame is small
   let frame: [Vec3, Vec3, Vec3] | null = null;
   for (let i = 0; i < planes.length; i++) {
@@ -1055,15 +1134,18 @@ function alignToFaces(points: Vec3[], planes: Plane[]): Vec3[] {
       }
     }
   }
-  if (!frame) return points;
+  if (!frame) return { points, frame: null };
   const [a, b, c] = frame;
-  return points.map((p) =>
-    unit([
-      a[0] * p[0] + b[0] * p[1] + c[0] * p[2],
-      a[1] * p[0] + b[1] * p[1] + c[1] * p[2],
-      a[2] * p[0] + b[2] * p[1] + c[2] * p[2],
-    ]).map((x) => x * len(p)) as Vec3,
-  );
+  return {
+    frame,
+    points: points.map((p) =>
+      unit([
+        a[0] * p[0] + b[0] * p[1] + c[0] * p[2],
+        a[1] * p[0] + b[1] * p[1] + c[1] * p[2],
+        a[2] * p[0] + b[2] * p[1] + c[2] * p[2],
+      ]).map((x) => x * len(p)) as Vec3,
+    ),
+  };
 }
 
 const sphereCache = new Map<string, Vec3[]>();

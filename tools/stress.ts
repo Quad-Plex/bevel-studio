@@ -9,6 +9,8 @@
  *
  *   npm run stress                                  every shape, 20 seeds each
  *   MODELS=cyl48,spike SEEDS=60 npm run stress      a subset, more cases
+ *   SET=extra|all                                   the second shape set (tools/shapes-extra.ts: twisted extrusions,
+ *                                                   polyhedra, mechanical parts, contacts) alone, or with the first
  *   CLAMP=on|off|mix                                Auto-limit (default mix, 75 % on)
  *   FIXSEG=4 FIXPROF=0.5                            pin segments / profile
  *   WIDTHS=1.2,2,3                                  widths to draw from, as multiples of each shape's scale
@@ -33,6 +35,7 @@ import { analyzeParsedStl } from '../src/engine/analyze';
 import { initKernel, bevelMesh, meshToStl } from '../src/engine/bevel/kernel';
 import { countInsideFacing } from '../src/engine/bevel/insideFacing';
 import { DEFAULT_BEVEL, EDGE_CONCAVE, EDGE_CONVEX, type MeshData } from '../src/engine/types';
+import { extraShapes } from './shapes-extra';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -124,6 +127,12 @@ const SHAPES: Shape[] = [
   { name: 'twist-box', scale: 8, build: () => cube(20, 12, 10).rotate([0, 0, 33]).add(cube(12, 20, 8).rotate([0, 0, -20]).translate([4, -2, 2])) },
   { name: 'ring-gear', scale: 3, build: () => prism(star(12, 14, 11), 6).subtract(Manifold.cylinder(8, 6, 6, 24).translate([0, 0, -1])) },
 ];
+
+const SET = process.env.SET ?? 'base';
+if (SET !== 'base') {
+  if (SET === 'extra') SHAPES.length = 0;
+  SHAPES.push(...extraShapes(wasm).map((x) => ({ name: x.name, scale: x.scale, build: x.build })));
+}
 
 type Analyzed = ReturnType<typeof analyzeParsedStl>;
 
@@ -267,7 +276,7 @@ const seeds = Number(process.env.SEEDS ?? 20);
 const seed0 = Number(process.env.SEED0 ?? 1);
 const clampMode = process.env.CLAMP ?? 'mix';
 const list: { name: string; scale: number; a: Analyzed }[] = [];
-if (!only || only.includes('hook')) list.push({ name: 'hook', scale: 3, a: loadHook() });
+if (SET !== 'extra' && (!only || only.includes('hook'))) list.push({ name: 'hook', scale: 3, a: loadHook() });
 for (const s of SHAPES) if (!only || only.includes(s.name)) list.push({ name: s.name, scale: s.scale, a: analyze(toMesh(s.build()), s.name) });
 
 const failures: Case[] = [];

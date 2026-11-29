@@ -49,6 +49,7 @@ import {
   add,
   arcPoints,
   blendFrame,
+  ringAlong,
   canalCutter,
   cross,
   dot,
@@ -87,6 +88,10 @@ const NEAR_NODES = 3;
 const SHORT_EDGE = 0.02;
 /** How far, as a fraction of the radius, a sweep reaches into the blend it meets. */
 const RING_OVERLAP = 0.002;
+/** A ring plane behind the node is followed up to this many radii past it. */
+const RING_BEHIND = 3;
+/** The sweep reaches this far (radii) past a ring plane behind the node, so the trim cuts a real face. */
+const RING_BEYOND_SLACK = 0.05;
 /**
  * Two separate sweeps that meet on a mitre plane (siblings at a corner, a rim and
  * the arc around an inside fillet) reach this far (fraction of the radius) past it. Trimmed to exactly the same plane they leave a membrane of the
@@ -656,8 +661,8 @@ function planOnce(
       const ok =
         frame !== null &&
         idle.every((f) => {
-          if (!frame.edges.some((d) => dot(d, f.dir) > 0.97)) return false;
-          const offset = dot(sub(frame.apex, point), f.dir);
+          const offset = ringAlong(frame, point, f.dir);
+          if (offset === null) return false;
           return offset > 1e-6 && topo.length[f.edge] - offset - runOutReserve(f, radius) > 0.5 * radius;
         });
       if (!ok) continue;
@@ -1020,11 +1025,12 @@ function planOnce(
         // the joint is not two coincident faces.
         let ringAt: Vec3 | null = null;
         let ringRadius = r;
+        // how far past the node the sweep has to run to reach a ring plane behind it
+        let beyond = 0;
         const blend = blended ? blendByNode.get(node) : undefined;
         if (blend?.frame) {
-          const match = blend.frame.edges.find((d) => dot(d, dirOut) > 0.97);
-          if (match) {
-            const offset = dot(sub(blend.frame.apex, point), dirOut);
+          const offset = ringAlong(blend.frame, point, dirOut);
+          if (offset !== null) {
             const past = offset >= L && ringPastEnd.has(`${node}:${e}`);
             if (offset > 1e-6 && (offset < L || past)) {
               ringOffset[end] = offset;
@@ -1032,6 +1038,25 @@ function planOnce(
               // the radius the sweep has reached by the ring plane
               const far = end === 0 ? rB : rA;
               ringRadius = past ? r : r + (far - r) * (offset / L);
+            } else if (
+              offset < -1e-6 &&
+              offset > -RING_BEHIND * r &&
+              list.filter((f) => f.job).length >= 3 &&
+              !list.some((f) => f.job && f.edge !== e && dot(f.dir, dirOut) < -COS_CONTINUE)
+            ) {
+              // The ball's centre lies past the edge's end: a face that slants away from the
+              // edge (an octagon's edge ending on the triangle that truncates a cube's corner)
+              // pushes the centre out along the edge's own axis. The blend's cell starts at that
+              // ring plane, beyond the node, so the sweep runs on to it at the blend's radius.
+              // Mitre-joined at the node it stopped short and left the slab between the two
+              // standing, a thorn of the unrounded corner at every vertex. Only at a corner of
+              // three or more selected edges none of which carries on the line of this one: where a
+              // rim steps from a flat end to a slanted cut (a thin tube cut at 30°, its rim turning
+              // 25° at the corner) the sweep would run on along the path of the next, and eight
+              // such extensions left slivers and a crossing in the wall.
+              ringOffset[end] = offset;
+              ringAt = add(point, mul(dirOut, offset - RING_OVERLAP * r));
+              beyond = -offset + RING_BEYOND_SLACK * r;
             }
           }
         }
@@ -1048,11 +1073,13 @@ function planOnce(
           if (end === 0) {
             if (steps) sweep.a = ringAt;
             else sweep.clipsA.push(trim);
+            if (beyond > 0) sweep.extendA = beyond;
             sweep.ringA = true;
             sweep.easeA = ease;
           } else {
             if (steps) sweep.b = ringAt;
             else sweep.clipsB.push(trim);
+            if (beyond > 0) sweep.extendB = beyond;
             sweep.ringB = true;
             sweep.easeB = ease;
           }
@@ -1126,7 +1153,7 @@ function planOnce(
     if (!blend?.frame) continue;
     const { point, radius, frame } = blend;
     for (const f of idle) {
-      const offset = dot(sub(frame.apex, point), f.dir);
+      const offset = ringAlong(frame, point, f.dir) ?? dot(sub(frame.apex, point), f.dir);
       const overlap = RING_OVERLAP * radius;
       const run = Math.min(RUN_OUT * radius, topo.length[f.edge] - offset - runOutReserve(f, radius));
       const start = add(point, mul(f.dir, offset - overlap));
@@ -1327,8 +1354,8 @@ function planOnce(
   for (const blend of blends) {
     if (!blend.frame || !(blend.radius > 0)) continue;
     for (const f of features.get(blend.node) ?? []) {
-      if (!f.job || !blend.frame.edges.some((d) => dot(d, f.dir) > 0.97)) continue;
-      const offset = dot(sub(blend.frame.apex, blend.point), f.dir);
+      const offset = f.job ? ringAlong(blend.frame, blend.point, f.dir) : null;
+      if (offset === null) continue;
       if (offset > 0) reach.set(`${blend.node}:${f.edge}`, offset / blend.radius);
     }
   }
@@ -1356,8 +1383,9 @@ function planOnce(
   for (const blend of blends) {
     if (!blend.frame || !(blend.radius > 0)) continue;
     for (const f of features.get(blend.node) ?? []) {
-      if (!f.job || !blend.frame.edges.some((d) => dot(d, f.dir) > 0.97)) continue;
-      const perRadius = dot(sub(blend.frame.apex, blend.point), f.dir) / blend.radius;
+      const along = f.job ? ringAlong(blend.frame, blend.point, f.dir) : null;
+      if (along === null) continue;
+      const perRadius = along / blend.radius;
       const farVertex = topo.v[f.edge * 2] === f.vertex ? topo.v[f.edge * 2 + 1] : topo.v[f.edge * 2];
       const next = (features.get(find(farVertex)) ?? []).filter((g) => g.job && g.edge !== f.edge && g.concave === f.concave);
       if (next.length !== 1) continue;
