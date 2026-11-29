@@ -174,6 +174,22 @@ either is given up (`lost`), not retried.
 and profiles over ~35 shapes and the hook and reports every result that is not
 watertight, crosses itself or has inverted faces, with the case to replay.
 
+## Reference acceptance
+
+`npm run acceptance` bevels `public/fixtures/hook-base.stl` with the same kernel
+the app uses and compares the result with a model that was made by hand in Blender:
+
+| | triangles | volume (mm³) | bbox (mm) |
+|---|---|---|---|
+| source (after repair) | 126 | 12 871.35 | 47.88 × 62.15 × 35.00 |
+| hand-made reference | 654 | 12 788.47 | 47.88 × 61.87 × 35.00 |
+| **all convex edges** | 1 382 | **12 828.21** (+0.31 %) | **47.88 × 61.92 × 35.00** |
+
+At a 0.5 mm width every edge keeps the full width; the tool lands within 0.4 % of
+the hand-made reference volume and 0.1 mm on the bounding box. The command asserts
+volume, bounding box, shell count, a triangle window, watertightness and zero
+self-intersections, and fails when the shape drifts.
+
 ## Invariants
 
 - **One canonical edge enumeration.** Analyzer and kernel must produce the same

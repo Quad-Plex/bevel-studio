@@ -23,6 +23,32 @@ must stay green when you touch geometry, and `npm run stress` must not fail more
 often than before (`SEEDS=30 CLAMP=on`
 is the run to compare; it prints the failing cases so they can be replayed).
 
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `npm run dev` | Vite dev server on port 5183 |
+| `npm run build` | Typecheck, then build `dist/` (serve it from the origin root) |
+| `npm run preview` | Serve the production build |
+| `npm test` | Vitest suite |
+| `npm run typecheck` | `tsc --noEmit` over `src/` and `tools/` |
+| `npm run check` | Typecheck and tests |
+| `npm run acceptance` | Reference bevel gate, exits non-zero on drift |
+| `npm run stress` | Random selections, widths and profiles over ~35 shapes; lists every invalid result |
+| `npm run bench` | 1.08 M-triangle import and bevel benchmark |
+| `npm run desktop:linux` | Portable Linux AppImage in `dist-desktop/` |
+| `npm run desktop:windows` | Portable Windows `.exe` in `dist-desktop/` (cross-built on Linux with `cargo-xwin`) |
+| `npm run desktop:all` | Both, on a Linux host |
+| `npm run tauri -- dev` | The desktop shell against the dev server |
+| `npm run version:set -- <version>` | Sync package, Cargo and Tauri versions |
+| `npm run version:check -- <version>` | Verify those versions agree |
+
+`tools/e2e-*.mjs` drive the built app in headless Chrome: start
+`npm run preview -- --port 4173`, then run one (`node tools/e2e-controls.mjs`).
+`tools/shot.mjs <url> <out.png>` takes a screenshot once the worker round trip has
+finished, and `tools/render-stl.py` renders STL files in headless Blender (usage in
+its header).
+
 ## Layout
 
 | Path | What lives there |
@@ -50,8 +76,9 @@ is the run to compare; it prints the failing cases so they can be replayed).
    export-blocked. Do not weaken the check to make a test pass.
 5. **Deterministic output.** The same mesh and parameters must produce the same
    mesh and STL bytes.
-6. **Measure before claiming.** Performance numbers in the README come from
-   `npm run bench` and the browser runs in `tools/`. Do not add estimates.
+6. **Measure before claiming.** Performance numbers in the docs and the changelog
+   come from `npm run bench` and the browser runs in `tools/`. Do not add
+   estimates.
 7. **Dependencies are a decision, not a detail.** Open an issue before adding
    one; the engine deliberately has a small dependency set.
 8. **No per-frame allocations** and no O(n) passes over the full mesh in code

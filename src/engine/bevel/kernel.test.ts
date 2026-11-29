@@ -543,8 +543,8 @@ const HOOK_PARAMS = { ...DEFAULT_BEVEL, width: 0.5, segments: 4, profile: 0.5, c
 
 /**
  * Smoke guard, not a benchmark: a loaded machine can be many times slower
- * than the machine the README numbers came from. Tighten this on a known-fast
- * box; `npm run bench` is the real performance measurement.
+ * than an idle one. Tighten this on a known-fast box; `npm run bench` is the
+ * real performance measurement.
  */
 const CONFIGURED_HOOK_BUDGET_MS = Number(process.env.BEVEL_HOOK_BUDGET_MS);
 const HOOK_BUDGET_MS =
