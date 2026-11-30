@@ -43,7 +43,10 @@ each import. A job whose epoch no longer matches is answered with
    overlap or touch (`mergeShells`: one Manifold union, only when the shells' boxes meet and
    the union differs from the parts) and repairs the union again.
 3. `src/engine/topo/` builds the canonical edge table: vertex pair, dihedral
-   angle, convexity, flags and per-edge `maxWidth`.
+   angle, convexity, flags and per-edge `maxWidth` (half the nearest other edge's midpoint
+   distance, bounded by the incident edges; an edge between coplanar faces, the diagonal of a
+   triangulated face, is no obstacle: its midpoint 0.12 mm from a rim edge held that edge to a
+   tenth of its neighbours' width and notched the bevel).
 4. The worker keeps the source mesh, then posts render arrays and the edge
    table as transferable buffers (the table is the main thread's from here on;
    the worker never reads it again). It copies every buffer before transferring,
@@ -139,7 +142,11 @@ either is given up (`lost`), not retried.
    of a curve) the chain's sweeps are trimmed at that plane all the same, on a
    later edge of the chain; mitre-trimmed at the node, the chain's lower arc was
    missing between the two planes and its tie-in ended in a flap. Where the clamp has ramped the radius by that plane, the sweep
-   starts there at the blend's own radius instead of being cut. Two more corner
+   starts there at the blend's own radius instead of being cut. Where three or more outside and three or more inside edges meet (the inner vertices of
+   a stella octangula), the inside fillets stop 2.5 radii short of the vertex (`SADDLE_BACK`)
+   at a flat end: the outside cuts are subtracted last and bit them there into slits and blades
+   0.08 mm thick, and nothing here rounds such a vertex as the ball would (the Minkowski
+   operations of Manifold take seconds and 70 000 triangles on a 24-triangle part). Two more corner
    cases are planned here. A *wrap*: two outside rims of the same dihedral that
    turn a corner over an unselected inside edge end on the plane through the
    node and a revolved section (`buildWrap`) carries the bevel round the corner
@@ -212,11 +219,28 @@ either is given up (`lost`), not retried.
    triangles standing in a fold, so nothing moves by more than half the step
    (at most 2 % of the width), the part's own vertices never move, and the
    stitched mesh is dropped unless it is still a valid solid of the same volume
-   with no more crossings or inward-facing triangles than before. Last, `bevel/slivers.ts`
+   with no more crossings or inward-facing triangles than before. Each mesh's crossings and
+   inward-facing triangles are counted once and handed on to the attempt. Last, `bevel/slivers.ts`
    takes out the sliver triangles the cuts leave (three corners all but in a line, under
    a micron tall): the long edge of each is flipped where that leaves two sound triangles over
-   the same four corners, and the short edge of a needle is collapsed, on the same terms. If the result
-   (even narrowed) still crosses itself, the whole bevel is retried at 0.97, 0.6,
+   the same four corners, and the short edge of a needle is collapsed, on the same terms; a triangle
+   of no area is merged with the two beside it when its middle corner has only those (exact), and
+   as a last resort its middle corner is moved a few micrometres (a tenth of a hundred-millionth of
+   a cubic millimetre). Its limits shrink with a bevel narrower than 0.05 mm, whose own strip is as
+   thin as the slivers; the whole cleanup is tried first, then without the collapses, then with
+   only the merges and the nudges (a flip across a warped quad changes the surface a little), and
+   results of up to 250 000 triangles are at least searched for triangles of no area.
+   Shells the cuts leave that the part did not have are dropped when smaller than a tenth of
+   the cube of the width (see above); a shell that is closed is judged by its own triangles
+   only when its triangles are tested for facing into the part, so a body resting on it (a rod
+   on a plate) does not count, and a triangle counts only if the test is wrong 2 µm and 0.2 µm in
+   front of it (a crevice thinner than the first is not a defect). A result that crosses itself
+   is then made again with only the edges near the crossings capped (up to four rounds, each
+   a little tighter, counted from when it starts and at most four seconds), which is part of the
+   kernel and not turned off by `narrowing: false`; the rest of the bevel keeps its width. Two
+   convex edges that meet at 5° (a rod's end rim leaving the plate edge it is sunk into) make
+   strips that overlap for millimetres, and the boolean leaves slivers there. If the result
+   (even so) still crosses itself, the whole bevel is retried at 0.97, 0.6,
    0.4 and 0.2 of the width, with the width each edge got scaled too (also with
    Auto-limit off, whose planner limits, such as a chain's inside folding over, are
    the ones being narrowed).

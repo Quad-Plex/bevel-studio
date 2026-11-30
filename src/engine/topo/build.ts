@@ -45,7 +45,8 @@ export function buildEdgeTable(mesh: MeshData, topology?: MeshTopology): EdgeTab
   const dihedral = new Float32Array(count);
   const flags = new Uint8Array(count);
   const tris = new Uint32Array(count * 2);
-  const maxWidth = computeMaxWidth(mesh, topo);
+  // edges between coplanar faces: a diagonal of a triangulated face, no geometry
+  const flat = new Uint8Array(count);
 
   const normals = new Float32Array(triCount * 3);
   for (let t = 0; t < triCount; t++) {
@@ -109,6 +110,7 @@ export function buildEdgeTable(mesh: MeshData, topology?: MeshTopology): EdgeTab
     const dot = Math.min(1, Math.max(-1, n1x * n2x + n1y * n2y + n1z * n2z));
     const deg = (Math.acos(dot) * 180) / Math.PI;
     dihedral[e] = deg;
+    if (incidence === 2 && deg < FLAT_DEG) flat[e] = 1;
 
     // A non-manifold edge has no unambiguous convexity; report the angle but
     // leave it ineligible for beveling.
@@ -130,6 +132,7 @@ export function buildEdgeTable(mesh: MeshData, topology?: MeshTopology): EdgeTab
     if (deg >= CREASE_DEG) flags[e] |= EDGE_CREASE;
   }
 
+  const maxWidth = computeMaxWidth(mesh, topo, flat);
   return { count, v, position, dihedral, flags, maxWidth, tris };
 }
 
@@ -147,6 +150,10 @@ function oppositeVertex(indices: Uint32Array, t: number, a: number, b: number): 
  *
  * `min(0.5 * shortest incident edge length, 0.5 * distance from this edge's
  * midpoint to the nearest non-incident edge midpoint)`, clamped to [0, 10] mm.
+ * An edge between coplanar faces (`flat`: the diagonal of a triangulated face)
+ * is not geometry and is no obstacle: the midpoint of a 3 mm diagonal across a
+ * cut face lay 0.12 mm from the rim edge beside it, and held that edge's width to
+ * 0.06 mm against 0.49 for its neighbours, a notch in the bevel of a sliced cylinder.
  *
  * The distance term is computed with a spatial hash of edge midpoints. Only
  * midpoints closer than the incident-edge term can lower the result, so the
@@ -155,7 +162,7 @@ function oppositeVertex(indices: Uint32Array, t: number, a: number, b: number): 
  * reference hook. Incident edges below MIN_CLAMP_EDGE are ignored because the
  * kernel bridges them instead of beveling them (see that constant).
  */
-export function computeMaxWidth(mesh: MeshData, topo: MeshTopology): Float32Array {
+export function computeMaxWidth(mesh: MeshData, topo: MeshTopology, flat?: Uint8Array): Float32Array {
   const edgeCount = topo.edgeCount;
   const out = new Float32Array(edgeCount);
   if (edgeCount === 0) return out;
@@ -257,7 +264,7 @@ export function computeMaxWidth(mesh: MeshData, topo: MeshTopology): Float32Arra
     for (let f = head[cellHash(cx, cy, cz) & tableMask]; f >= 0; f = next[f]) {
       if (stamp[f] === queryId) continue;
       stamp[f] = queryId;
-      if (f === e) continue;
+      if (f === e || (flat && flat[f])) continue;
       const fa = v[f * 2];
       const fb = v[f * 2 + 1];
       if (fa === a || fa === b || fb === a || fb === b) continue;
@@ -349,7 +356,7 @@ export function computeMaxWidth(mesh: MeshData, topo: MeshTopology): Float32Arra
     // stays exact rather than silently optimistic.
     if (capped && !stopped) {
       for (let f = 0; f < edgeCount; f++) {
-        if (f === e) continue;
+        if (f === e || (flat && flat[f])) continue;
         const fa = v[f * 2];
         const fb = v[f * 2 + 1];
         if (fa === a || fa === b || fb === a || fb === b) continue;

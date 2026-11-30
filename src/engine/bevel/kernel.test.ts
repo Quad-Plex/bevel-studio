@@ -7,9 +7,10 @@ import { edgeKey, keyA, keyB, orderEdges } from '../topo/edgeOrder';
 import { analyzeParsedStl } from '../analyze';
 import { DEFAULT_BEVEL, EDGE_CONCAVE, EDGE_CONVEX, type MeshData } from '../types';
 import { bevelMesh, initKernel, manifoldToMesh, meshToManifold, meshToStl } from './kernel';
-import { countInsideFacing } from './insideFacing';
-import { buildBvh } from './bvh';
+import { countInsideFacing, countInsideFacingFast } from './insideFacing';
+import { buildBvh, raycast } from './bvh';
 import { planBevel } from './plan';
+import { extraShapes } from '../../../tools/shapes-extra';
 import { arcPoints, blendFrame, ringAlong, section, sectionFrame } from './sweep';
 import { buildTopology } from './topology';
 
@@ -558,6 +559,16 @@ const HOOK_BUDGET_MS =
 let hullOf: (points: number[][]) => MeshData;
 /** A 14 mm square bar, 30 mm long, twisted 90° over the given number of slices. */
 let twistedBar: (slices: number) => MeshData;
+/** Two 20 × 30 × 6 mm blocks joined by a 0.4 mm web 4 mm wide (a living hinge). */
+let livingHinge: () => MeshData;
+/** A 30 × 20 × 4 mm plate with a 32-sided rod (radius 4, 30 mm) lying along it, its axis `sink` mm lower than tangent. */
+let rodOnPlate: (sink: number) => MeshData;
+/** A 64-sided cylinder (radius 10, 30 mm) with its top cut by a plane tilted 35°. */
+let slicedCylinder: () => MeshData;
+/** A 10 mm block with a 1.8 µm slit cut down into it from the top, along its whole length. */
+let slitBlock: () => MeshData;
+/** The 76 shapes of tools/shapes-extra.ts, built with the test's own Manifold instance. */
+let extra: (name: string) => MeshData;
 /** A 40 mm tube (outer radius 8, wall 1.4, 48 sides) with its ends cut by two parallel planes 30° off square. */
 let obliqueTube: () => MeshData;
 
@@ -607,6 +618,30 @@ function rollingBallDeviation(source: MeshData, result: MeshData, radius: number
   return worst;
 }
 
+/**
+ * Area (mm²) of the triangles with less than `limit` mm of solid behind them: a ray from just inside
+ * each triangle, along its inward normal, to the next surface. A sheet the cutters left standing, or
+ * a slit, is all of it; a bevel on a part thicker than the limit has none.
+ */
+function thinSheetArea(mesh: MeshData, limit: number): number {
+  const bvh = buildBvh(mesh);
+  const { positions: p, indices: idx } = mesh;
+  let area = 0;
+  for (let t = 0; t < idx.length / 3; t++) {
+    const [a, b, c] = [0, 1, 2].map((k) => idx[t * 3 + k] * 3);
+    const e1 = [p[b] - p[a], p[b + 1] - p[a + 1], p[b + 2] - p[a + 2]];
+    const e2 = [p[c] - p[a], p[c + 1] - p[a + 1], p[c + 2] - p[a + 2]];
+    const n = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+    const l = Math.hypot(n[0], n[1], n[2]);
+    if (l < 1e-9) continue;
+    const u = n.map((x) => x / l);
+    const hit = { tri: -1 };
+    const d = raycast(bvh, (p[a] + p[b] + p[c]) / 3 - u[0] * 1e-3, (p[a + 1] + p[b + 1] + p[c + 1]) / 3 - u[1] * 1e-3, (p[a + 2] + p[b + 2] + p[c + 2]) / 3 - u[2] * 1e-3, -u[0], -u[1], -u[2], 1e3, new Set([t]), hit);
+    if (Number.isFinite(d) && d < limit) area += l / 2;
+  }
+  return area;
+}
+
 describe('bevel kernel', () => {
   beforeAll(async () => {
     await initKernel();
@@ -615,6 +650,47 @@ describe('bevel kernel', () => {
     hullOf = (points) => {
       const hull = wasm.Manifold.hull(points as [number, number, number][]);
       const out = hull.getMesh();
+      const positions = new Float32Array((out.vertProperties.length / out.numProp) * 3);
+      for (let i = 0; i < positions.length / 3; i++) for (let k = 0; k < 3; k++) positions[i * 3 + k] = out.vertProperties[i * out.numProp + k];
+      return { positions, indices: new Uint32Array(out.triVerts) };
+    };
+    livingHinge = () => {
+      const { Manifold } = wasm;
+      const hinge = Manifold.cube([20, 30, 6], false)
+        .add(Manifold.cube([20, 30, 6], false).translate([23, 0, 0]))
+        .add(Manifold.cube([4, 30, 0.4], false).translate([19, 0, 2.8]));
+      const out = hinge.getMesh();
+      const positions = new Float32Array((out.vertProperties.length / out.numProp) * 3);
+      for (let i = 0; i < positions.length / 3; i++) for (let k = 0; k < 3; k++) positions[i * 3 + k] = out.vertProperties[i * out.numProp + k];
+      return { positions, indices: new Uint32Array(out.triVerts) };
+    };
+    rodOnPlate = (sink) => {
+      const { Manifold } = wasm;
+      const part = Manifold.cube([30, 20, 4], false).add(Manifold.cylinder(30, 4, 4, 32).rotate([0, 90, 0]).translate([0, 10, 8 - sink]));
+      const out = part.getMesh();
+      const positions = new Float32Array((out.vertProperties.length / out.numProp) * 3);
+      for (let i = 0; i < positions.length / 3; i++) for (let k = 0; k < 3; k++) positions[i * 3 + k] = out.vertProperties[i * out.numProp + k];
+      return { positions, indices: new Uint32Array(out.triVerts) };
+    };
+    slicedCylinder = () => {
+      const { Manifold } = wasm;
+      const part = Manifold.cylinder(30, 10, 10, 64).intersect(Manifold.cube([60, 60, 60], false).translate([-30, -30, -60]).rotate([35, 0, 0]).translate([0, 0, 18]));
+      const out = part.getMesh();
+      const positions = new Float32Array((out.vertProperties.length / out.numProp) * 3);
+      for (let i = 0; i < positions.length / 3; i++) for (let k = 0; k < 3; k++) positions[i * 3 + k] = out.vertProperties[i * out.numProp + k];
+      return { positions, indices: new Uint32Array(out.triVerts) };
+    };
+    slitBlock = () => {
+      const { Manifold } = wasm;
+      const part = Manifold.cube([10, 10, 10], false).subtract(Manifold.cube([0.0018, 12, 8], false).translate([5, -1, 4]));
+      const out = part.getMesh();
+      const positions = new Float32Array((out.vertProperties.length / out.numProp) * 3);
+      for (let i = 0; i < positions.length / 3; i++) for (let k = 0; k < 3; k++) positions[i * 3 + k] = out.vertProperties[i * out.numProp + k];
+      return { positions, indices: new Uint32Array(out.triVerts) };
+    };
+    extra = (name) => {
+      const shape = extraShapes(wasm).find((x) => x.name === name)!;
+      const out = shape.build().getMesh();
       const positions = new Float32Array((out.vertProperties.length / out.numProp) * 3);
       for (let i = 0; i < positions.length / 3; i++) for (let k = 0; k < 3; k++) positions[i * 3 + k] = out.vertProperties[i * out.numProp + k];
       return { positions, indices: new Uint32Array(out.triVerts) };
@@ -1478,6 +1554,135 @@ describe('bevel kernel', () => {
     const result = bevelMesh(part.mesh, Uint32Array.from(edges), { ...DEFAULT_BEVEL, width: 0.07, segments: 4, profile: 0.5, clampOverlap: true }, part.edges.maxWidth);
     expect(result.manifold).toBe(true);
     expect(result.selfIntersections).toBe(0);
+  });
+
+  it('leaves no triangle of no area, however narrow the bevel (a living hinge, 0.02 mm on a 0.4 mm web)', () => {
+    // The strip of a 0.02 mm bevel is made of triangles a millimetre or less wide, as thin as the
+    // limits of the sliver cleanup, which took the bevel off with them and was refused; the four
+    // triangles of no area the cuts left (corners in a line, where the boolean closed a T-junction)
+    // stayed. The limits now shrink with the bevel and the zero-area triangles are merged away.
+    const part = analyzeParsedStl(parseStl(meshToStl(livingHinge()), 1e-4), 'hinge');
+    const edges: number[] = [];
+    for (let e = 0; e < part.edges.count; e++) if (part.edges.dihedral[e] >= 20 && part.edges.flags[e] & EDGE_CONVEX) edges.push(e);
+    expect(edges.length).toBe(32);
+    const result = bevelMesh(part.mesh, Uint32Array.from(edges), { ...DEFAULT_BEVEL, width: 0.02, segments: 4, profile: 0.5, clampOverlap: true }, part.edges.maxWidth);
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    const { positions: p, indices: idx } = result.mesh;
+    let flat = 0;
+    for (let t = 0; t < idx.length; t += 3) {
+      const [a, b, c] = [0, 1, 2].map((k) => idx[t + k] * 3);
+      const u = [p[b] - p[a], p[b + 1] - p[a + 1], p[b + 2] - p[a + 2]];
+      const v = [p[c] - p[a], p[c + 1] - p[a + 1], p[c + 2] - p[a + 2]];
+      if (Math.hypot(u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]) < 1e-9) flat++;
+    }
+    expect(flat).toBe(0);
+  });
+
+  it('does not read the wall of a crevice thinner than the test distance as facing into the part (a 1.8 µm slit)', () => {
+    // The test point 2 µm in front of a triangle on the wall of a slit 1.8 µm wide is inside the
+    // opposite wall: where a rod sunk into a plate meets it the rod's facet is 1.8 µm above the plate.
+    const block = slitBlock();
+    expect(countInsideFacing(block, 6000)).toBe(0);
+    expect(countInsideFacingFast(block)).toBe(0);
+  });
+
+  it('leaves a rod sunk 0.02 mm into a plate bevelled sound where its rim meets the plate, narrowing only the edges there (12 segments, 0.1 mm, no global fallback)', { timeout: 60_000 }, () => {
+    // The rod's end rim leaves the plate's end edge at 5.6°: two convex edges at that angle make
+    // strips that overlap for a couple of millimetres, and the boolean leaves slivers that cross
+    // (37 crossing pairs). Only the edges near them are narrowed, whatever `narrowing` says.
+    const part = analyzeParsedStl(parseStl(meshToStl(rodOnPlate(0.02)), 1e-4), 'rod');
+    const edges: number[] = [];
+    for (let e = 0; e < part.edges.count; e++) if (part.edges.dihedral[e] >= 20 && part.edges.flags[e] & EDGE_CONVEX) edges.push(e);
+    expect(edges.length).toBe(78);
+    const result = bevelMesh(part.mesh, Uint32Array.from(edges), { ...DEFAULT_BEVEL, width: 0.1, segments: 12, profile: 0.75, clampOverlap: true }, undefined, { narrowing: false });
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    expect(result.warnings.some((w) => w.code === 'bevel.insideFacing')).toBe(false);
+    const narrowed = result.warnings.find((w) => w.code === 'bevel.narrowed');
+    expect(narrowed?.message).toContain('around it');
+    // most of the bevel keeps its width
+    const full = Array.from(result.appliedWidth).filter((w) => w > 0.0999).length;
+    expect(full).toBeGreaterThan(50);
+  });
+
+  it('gives the whole rim of a sliced cylinder one width, not a notch where a triangulation diagonal passes (35° cut, 1.05 mm)', () => {
+    // The analyzer's per-edge limit was half the distance to the nearest other edge's midpoint, and
+    // the midpoint of a 3 mm diagonal across the cut face lay 0.12 mm from one rim edge: 0.059 mm
+    // for that edge against 0.49 for its neighbours, and the planner ramped between them, a step
+    // of 0.2 mm in the bevel. A diagonal of a flat face is no obstacle.
+    const part = analyzeParsedStl(parseStl(meshToStl(slicedCylinder()), 1e-4), 'sliced');
+    const edges: number[] = [];
+    for (let e = 0; e < part.edges.count; e++) if (part.edges.dihedral[e] >= 20 && part.edges.flags[e] & EDGE_CONVEX) edges.push(e);
+    const result = bevelMesh(part.mesh, Uint32Array.from(edges), { ...DEFAULT_BEVEL, width: 1.05, segments: 4, profile: 0.5, clampOverlap: true }, part.edges.maxWidth);
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    const rim: number[] = [];
+    edges.forEach((e, i) => {
+      const z = (part.edges.position[e * 6 + 2] + part.edges.position[e * 6 + 5]) / 2;
+      if (z > 10 && result.appliedWidth[i] > 0) rim.push(result.appliedWidth[i]);
+    });
+    expect(rim.length).toBe(64);
+    expect(Math.min(...rim)).toBeGreaterThan(0.7 * Math.max(...rim)); // it varies smoothly with the cut (0.48 to 0.58); the notch was a tenth
+  });
+
+  it('leaves no sheet or slit where four outside and four inside edges meet (a stella octangula, every edge, 1.4 mm)', () => {
+    // The inner vertices of the star have four ridges and four valleys. The outside cuts are
+    // subtracted last, so near such a vertex they bit the inside fillets, which were left as slits and
+    // blades 0.08 mm thick (162 triangles, 32 mm²). The fillets now stop 2.5 radii short of it.
+    const tip = (s: number) => [[10, 10, 10], [10, -10, -10], [-10, 10, -10], [-10, -10, 10]].map((v) => v.map((x) => x * s));
+    const star = unionMeshes(hullOf(tip(1)), hullOf(tip(-1)));
+    const table = buildTestEdgeTable(star);
+    const edges = Uint32Array.from(Array.from({ length: table.count }, (_, e) => e).filter((e) => table.dihedral[e] >= 20 && table.convex[e] !== 2));
+    expect(edges.length).toBe(36);
+    const result = bevelMesh(star, edges, { ...PARAMS, width: 1.4, segments: 4, clampOverlap: false });
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    expect(thinSheetArea(result.mesh, 0.3)).toBe(0);
+  });
+
+  it('leaves no triangle of no area where a whole line of corners has them (a hex nut, 107 of its edges, 0.28 mm)', () => {
+    // Seven corners on one line, each the middle of a triangle of no area: the nudge moved all of them
+    // by the same vector, so the line stayed a line and four of the triangles stayed flat. Each corner
+    // now moves by a distance of its own.
+    const part = analyzeParsedStl(parseStl(meshToStl(extra('hex-nut')), 1e-4), 'nut');
+    const rng = (seed: number) => {
+      let a = seed >>> 0;
+      return () => {
+        a = (a + 0x6d2b79f5) | 0;
+        let x = Math.imul(a ^ (a >>> 15), 1 | a);
+        x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+        return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+      };
+    };
+    const sharp: number[] = [];
+    let convex = 0;
+    let concave = 0;
+    for (let e = 0; e < part.edges.count; e++) {
+      if (part.edges.dihedral[e] < 20) continue;
+      if (part.edges.flags[e] & EDGE_CONVEX) {
+        convex++;
+        sharp.push(e);
+      } else if (part.edges.flags[e] & EDGE_CONCAVE) {
+        concave++;
+        sharp.push(e);
+      }
+    }
+    // the survey's subset: the sharp edges (outside ones first), each kept with a chance of 0.4
+    const pick = rng(convex * 31 + concave);
+    const chosen = Uint32Array.from([...sharp.filter((e) => part.edges.flags[e] & EDGE_CONVEX), ...sharp.filter((e) => part.edges.flags[e] & EDGE_CONCAVE)].filter(() => pick() < 0.4));
+    expect(chosen.length).toBe(107);
+    const result = bevelMesh(part.mesh, chosen, { ...DEFAULT_BEVEL, width: 0.28, segments: 4, profile: 0.5, clampOverlap: true }, part.edges.maxWidth);
+    expect(result.manifold).toBe(true);
+    const { positions: p, indices: idx } = result.mesh;
+    let flat = 0;
+    for (let t = 0; t < idx.length; t += 3) {
+      const [a, b, c] = [0, 1, 2].map((k) => idx[t + k] * 3);
+      const u = [p[b] - p[a], p[b + 1] - p[a + 1], p[b + 2] - p[a + 2]];
+      const v = [p[c] - p[a], p[c + 1] - p[a + 1], p[c + 2] - p[a + 2]];
+      if (Math.hypot(u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]) < 1e-9) flat++;
+    }
+    expect(flat).toBe(0);
   });
 
   it('keeps the corner ball inside a small part (tetrahedron, width above its inscribed radius)', () => {

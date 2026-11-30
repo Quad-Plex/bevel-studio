@@ -6,6 +6,86 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+The six known issues of 0.10.0, worked through one by one on the shapes that showed them
+(`npm run hostile` and `npm run stress` with `SET=extra`, the real app, renders of every
+result). Four are fixed outright, the fins of the fifth are fixed and its vertex is not rounded
+as the ball would (that was measured and is not practical), and the sixth is measured and
+mostly a limit (below). `npm run stress` (1 170 runs) still has 0 failing, `npm run stress` on
+the 76 new shapes (662 runs) has 0 failing (it had 5), and in `npm run hostile` on the new set
+(1 695 runs) 15 hard flags are gone (zero-area triangles 8 → 1 then 0 with the last fix,
+inward-facing triangles 7 → 0) with none new; the first set (1 350 runs) has none either.
+The reference hook keeps its volumes (`npm run acceptance`).
+
+### Fixed
+
+- A rod resting exactly tangent on a plate (two bodies touching along a line), or a block set
+  against another, raised "1 triangle of the result face into the part". The test point 2 µm in
+  front of a triangle at the contact is inside the other body. A closed shell is now judged by its
+  own triangles only (and the wall of a cavity, a shell of negative volume, by the opposite parity,
+  so a hollow part reads as before); a loose sheet keeps the old all-triangle test. A rod sunk
+  0.02 mm into a plate gave the same warning from a different cause: where it meets the plate
+  the rod's facet is 1.8 µm above it over a few tenths of a millimetre, a crevice thinner than the
+  test distance. A triangle now counts only when the parity is wrong 2 µm and 0.2 µm in front of it.
+- A result that crossed itself could only be offered narrower as a whole. A rod's end rim leaves
+  the plate edge it is sunk into at 5.6°; two convex edges at that angle make strips that overlap
+  for millimetres and the boolean leaves slivers that cross (37 pairs at 0.1 mm, 12 segments).
+  The kernel now takes the crossings of such a result and caps only the selected edges near them,
+  four rounds at most, each a little tighter and counted from when it starts; the rest of the bevel
+  keeps its width and the notes say how many edges were narrowed and to what. It runs with
+  `narrowing: false` too, which now only turns the global offer off. Stress on the rod shapes
+  (rod tangent, sunk 0.02 mm, 0.05 mm clear; 10 seeds each): 5 of 30 failing before, 0 after.
+- Zero-area triangles (corners exactly in a line, where the boolean closed a T-junction) stayed
+  in a result when its whole sliver cleanup was refused, which it was for a bevel narrower than
+  about 0.05 mm: the strip of a 0.02 mm bevel is as thin as the cleanup's limits, and the
+  collapses would have taken 0.044 mm³ of its 0.046. The limits now shrink with the narrowest
+  bevel, a triangle of no area is merged away with the two beside it where its middle corner has
+  only those (exact: the surface does not move), and the cleanup is tried at three levels (all of
+  it; without the collapses; only the merges and a last resort that moves a middle corner by
+  10 µm or a few single-precision steps), so one bad collapse no longer takes the rest with it.
+  Results of up to 250 000 triangles are searched for them (60 000 before). The living hinge at
+  0.02 mm: 4 → 0; a 200 mm bar's 195 mm long triangle, a coil strip of 79 460 triangles and a twisted
+  ribbon at 0.05 mm: all 0. Corners of a run along one line that are nudged alike stay on a line
+  (a hex nut with 107 edges selected had seven, four triangles stayed flat), so each moves by a
+  distance of its own, one to four times the least.
+- A cylinder cut at 35° had a step of 0.2 mm in the rim's bevel where the rim turns acute. The
+  analyzer's per-edge width limit was half the distance to the nearest other edge's midpoint, and
+  the midpoint of a 3 mm diagonal across the cut face (an edge between coplanar faces, no geometry)
+  lay 0.12 mm from one rim edge: 0.059 mm for that edge against 0.49 for its neighbours, and the
+  planner ramped between them. Coplanar edges are no obstacle now; the rim has 0.48 to 0.58 mm
+  round the whole ellipse (it was 0.057 at three edges). The hook's acceptance is unchanged.
+- Where four outside and four inside edges meet (the inner vertices of a stella octangula), the
+  inside fillets ended in slits and blades 0.08 mm thick standing against the rounded ridges (162
+  triangles, 32 mm² behind less than 0.1 mm of solid, 274 within 0.6 mm): the outside cuts are
+  subtracted last and bit the fillets there. Fillets now stop 2.5 radii short of such a vertex at a
+  flat end and the notes say so; no triangle of the result has under 0.6 mm of solid behind it.
+  Shorter distances were measured (0.5 to 2: 41 to 190 triangles are left) and the vertex itself is not
+  rounded as the ball would: that needs the Minkowski sum and difference, which Manifold has and
+  which take 1 to 3 seconds and up to 73 000 triangles on this 24-triangle part.
+
+### Changed
+
+- The kernel counts a mesh's crossings and inward-facing triangles once and hands the counts on
+  to the attempt: a twisted bar of 376 edges is 4.2 s, it was 5.1.
+- The analyzer's `maxWidth` ignores coplanar edges (see above); the reference test and the cube's
+  expected values say so.
+
+### Known issues
+
+- Large selections on twisted or coiled parts take seconds: 4.2 s for the twisted square bar's
+  376 edges (13 000 triangles), 13 s for a coil strip's 1 452 (79 000). A profile of the bar:
+  3.0 s of 4.4 is WebAssembly (the boolean of 27 000 cutter triangles, rebuilding the solid for
+  each cleanup step, decomposing 233 loose lumps), 0.7 s the JavaScript self-intersection check;
+  with every optional stage off it is still 3.9 s. A faster preview while a slider moves would have to
+  differ from what is exported, which the worker protocol does not allow.
+- At a vertex where three or more outside and three or more inside edges meet the corner is not
+  rounded as the ball would be, and the inside fillets stop short of it, which looks like bars
+  lying in the valleys of a short edge (a stella octangula's). Rounding it exactly needs the Minkowski
+  sum and difference of Manifold, which took 1 to 3 seconds on that 24-triangle part (up to 73 000
+  triangles) and gave volumes that were not right.
+- A tapered twisted triangle with every inside and outside edge selected at 0.2 mm still has seven
+  loose shells larger than a tenth of the cube of the width; they are kept and reported ("The result
+  has 7 separate shells").
+
 ## [0.10.0] — 2026-11-29
 
 A second survey, on 76 shapes the first two did not have (polyhedra with other vertex

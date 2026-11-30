@@ -28,7 +28,7 @@ import { BAND, linkChains, planBevel, type PlannedSweep, type PlannedWrap } from
 import { countSelfIntersections } from './selfIntersection';
 import { countInsideFacingFast } from './insideFacing';
 import { stitchSteps } from './stitch';
-import { cleanSlivers } from './slivers';
+import { cleanSlivers, SLIVER_ALTITUDE } from './slivers';
 import {
   add,
   buildChainSweep,
@@ -107,7 +107,9 @@ export interface BevelKernelOptions {
   /**
    * Set false to report a result that still crosses itself after the retries
    * as it is, instead of trying the whole bevel a little narrower (the stress
-   * harness measures the kernel without this safety net).
+   * harness measures the kernel without this safety net). Narrowing only the
+   * edges near the crossings (`relieveCrossings`) is part of the kernel and
+   * stays on.
    */
   narrowing?: boolean;
   /** Set false to skip the retries with the arcs pulled in (the narrower attempts do: they are only worth a clean first try). */
@@ -145,6 +147,13 @@ const LOOSE_FRAGMENT = 0.1;
  * matter of tidiness, and on a million triangles it cost four seconds of a live preview.
  */
 const SLIVER_MAX_TRIANGLES = 60_000;
+/**
+ * Above that, a result is only searched for triangles of no area (a scan that costs nothing when there
+ * are none), and those are taken out up to this many triangles.
+ */
+const DEGENERATE_MAX_TRIANGLES = 250_000;
+/** A bevel narrower than this (mm) has its sliver limits scaled down with it (see `cleanSlivers`). */
+const SLIVER_SCALE_WIDTH = 0.05;
 
 /** How much narrower the whole bevel is tried when the full width still crosses itself. */
 const NARROWER = [0.97, 0.6, 0.4, 0.2];
@@ -287,6 +296,11 @@ function baseShells(cached: CachedMesh): number {
     }
   }
   return cached.baseShells;
+}
+
+/** The sliver cleanup of a result, with its limits scaled to the narrowest bevel (1 at 0.05 mm and up). */
+interface Tidy {
+  scale: number;
 }
 
 /**
@@ -655,13 +669,13 @@ interface CleanupResult {
   /** edges collapsed to close hairline steps between cutter surfaces */
   stitched?: number;
   ok: boolean;
+  /** self-intersecting triangle pairs of `mesh`, when the cleanup measured it and found none */
+  crossings?: number;
+  /** triangles of `mesh` whose front faces into the part, when the cleanup measured it */
+  inside?: number;
 }
 
 interface Attempt extends CleanupResult {
-  /** self-intersecting triangle pairs, computed on demand */
-  crossings?: number;
-  /** triangles whose front faces into the part, computed on demand */
-  inside?: number;
   /** centroids of the triangles that cross, with `crossings` */
   crossingPoints?: Vec3[];
   buildMs: number;
@@ -672,7 +686,7 @@ interface Attempt extends CleanupResult {
 }
 
 /** Drop zero-volume fragments, weld at 1e-3 and rebuild the Manifold. */
-function cleanup(raw: Manifold, baseVolume: number, instance: ManifoldToplevel, stitchStep = 0, tidy = true, debris: Debris | null = null): CleanupResult {
+function cleanup(raw: Manifold, baseVolume: number, instance: ManifoldToplevel, stitchStep = 0, tidy: Tidy | null = { scale: 1 }, debris: Debris | null = null): CleanupResult {
   const parts = raw.decompose();
   // Every handle made here that the result does not carry is released when this
   // returns: they are WASM allocations the garbage collector cannot see.
@@ -687,7 +701,7 @@ function cleanupParts(
   baseVolume: number,
   instance: ManifoldToplevel,
   stitchStep: number,
-  tidy: boolean,
+  tidy: Tidy | null,
   debris: Debris | null,
 ): CleanupResult {
   const eps = Math.max(1e-9, Math.abs(baseVolume) * 1e-9);
@@ -793,10 +807,22 @@ function cleanupParts(
     }
     // Flip and collapse the slivers the cuts left (see slivers.ts), on the same terms: still a
     // valid solid of the same volume, and no more crossings or inward-facing triangles.
-    if (tidy && final.mesh.indices.length / 3 <= SLIVER_MAX_TRIANGLES) {
+    // what the cleanup measured of the mesh it returns (null: nothing, or the mesh changed since)
+    let known: { crossings: number; inside: number } | null | undefined = null;
+    if (tidy && final.mesh.indices.length / 3 <= DEGENERATE_MAX_TRIANGLES) {
       const mask = final.faceIds ? bevelMask(final.faceIds, final.mesh.indices.length / 3) ?? null : null;
-      const tidied = cleanSlivers(final.mesh.positions, final.mesh.indices, mask);
-      if (tidied) {
+      const large = final.mesh.indices.length / 3 > SLIVER_MAX_TRIANGLES;
+      // The whole cleanup first. If it costs more volume than the bevel can spare (a collapse, or the
+      // flips across the warped quads of a twisted part) or brings two surfaces together, it is tried
+      // without the collapses, and then with only the merges and the nudges, which move nothing or
+      // micrometres: one bad collapse used to take the lot with it, the zero-area triangles too.
+      // the defects of a mesh (crossings and triangles facing in) are counted once and handed on
+      const measure = (m: MeshData): { crossings: number; inside: number } =>
+        m.indices.length / 3 > CHECK_MAX_TRIANGLES ? { crossings: 0, inside: 0 } : { crossings: countSelfIntersections(m), inside: countInsideFacingFast(m) };
+      let before: { crossings: number; inside: number } | null = null;
+      for (const level of [2, 1, 0] as const) {
+        const tidied = cleanSlivers(final.mesh.positions, final.mesh.indices, mask, large ? 2e-7 : SLIVER_ALTITUDE * tidy.scale, tidy.scale, level);
+        if (!tidied) break;
         let ids: Uint32Array | null = null;
         if (final.faceIds) {
           ids = new Uint32Array(tidied.indices.length / 3);
@@ -819,19 +845,26 @@ function cleanupParts(
         let tidiedMesh: ReturnType<typeof manifoldToMeshWithFaces> | null = null;
         if (accepted && trial) {
           tidiedMesh = manifoldToMeshWithFaces(trial);
-          // Flips alone move nothing (the same four corners are joined the other way), so only
-          // the collapses, which move corners by microns, are checked for what they might cross.
-          if (tidied.collapsed > 0) {
-            const defects = (m: MeshData): number =>
-              m.indices.length / 3 > CHECK_MAX_TRIANGLES ? 0 : countSelfIntersections(m) + countInsideFacingFast(m);
-            if (defects(tidiedMesh.mesh) > defects(final.mesh)) accepted = false;
-          }
+          // Flips and merges alone move nothing (the same corners are joined the other way), so only
+          // the collapses and nudges, which move corners by microns, are checked for what they might cross.
+          if (tidied.collapsed + tidied.nudged > 0) {
+            const after = measure(tidiedMesh.mesh);
+            if (after.crossings + after.inside > 0) {
+              before ??= measure(final.mesh);
+              if (after.crossings + after.inside > before.crossings + before.inside) accepted = false;
+            }
+            if (accepted) known = after;
+          } else if (accepted) known = null;
         }
         if (accepted && trial && tidiedMesh) {
           free(rebuilt);
           rebuilt = trial;
           final = tidiedMesh;
-        } else free(trial);
+          if (known === undefined) known = null;
+          break;
+        }
+        known = undefined;
+        free(trial);
       }
     }
     // The union of several shells is ours alone; a part is freed by `cleanup`.
@@ -847,6 +880,9 @@ function cleanupParts(
       weldedVerts,
       stitched,
       ok: true,
+      // a count of crossings is handed on only when it is none: the attempt wants their places otherwise
+      ...(known && known.crossings === 0 ? { crossings: 0 } : {}),
+      ...(known ? { inside: known.inside } : {}),
     };
   }
 
@@ -888,7 +924,12 @@ export function bevelMesh(
 ): BevelKernelResult {
   const started = now();
   const first = bevelOnce(mesh, edgeIds, params, maxWidth, options);
-  if ((first.manifold && first.selfIntersections === 0) || options.narrowing === false) return first;
+  if (first.manifold && first.selfIntersections === 0) return first;
+  // Narrow the edges around the crossings only, the rest of the bevel keeping its width. This is part
+  // of the kernel, not an offer to the user: `narrowing: false` is for the whole bevel.
+  const relieved = relieveCrossings(mesh, edgeIds, params, maxWidth, options, first);
+  if (relieved) return relieved;
+  if (options.narrowing === false) return first;
   const attempt = now() - started;
   if (!(params.width > 0) || first.warnings.some((w) => w.code === 'bevel.boolean')) return first;
   // A corner that still crosses itself after the retries often does not at a
@@ -938,6 +979,104 @@ export function bevelMesh(
   return first;
 }
 
+/** How much of an edge's width is kept, round by round, when it lies near a crossing. */
+const RELIEF_FACTORS = [0.7, 0.45, 0.25, 0.12];
+/** The rounds after the first stop once they have taken this long (ms). */
+const RELIEF_BUDGET_MS = 4000;
+/** An edge is near a crossing when it comes within this many of its own widths of it. */
+const RELIEF_REACH = 4;
+
+/**
+ * A result that crosses itself, made again with the selected edges near the crossings narrower. Two
+ * convex edges that meet at 5° (a rod's end rim leaving the plate's edge it rests in) make strips
+ * that overlap for a couple of millimetres, and the boolean leaves slivers that cross there; the
+ * rest of the bevel does not need to give way for it. Each round takes the crossings of the last
+ * result and caps the edges near them a little more; null when no round gives a sound result.
+ */
+function relieveCrossings(
+  mesh: MeshData,
+  edgeIds: Uint32Array,
+  params: BevelParams,
+  maxWidth: Float32Array | undefined,
+  options: BevelKernelOptions,
+  first: BevelKernelResult,
+): BevelKernelResult | null {
+  if (!(params.width > 0) || edgeIds.length === 0) return null;
+  const started = now();
+  if (first.warnings.some((w) => w.code === 'bevel.boolean') || first.mesh.indices.length / 3 > CHECK_MAX_TRIANGLES) return null;
+  const topo = topologyFor(mesh).topo;
+  const p = mesh.positions;
+  let top = 0;
+  for (const e of edgeIds) top = Math.max(top, e);
+  const caps = new Float32Array(top + 1).fill(Infinity);
+  if (maxWidth) for (let e = 0; e <= top && e < maxWidth.length; e++) if (Number.isFinite(maxWidth[e])) caps[e] = maxWidth[e];
+  const narrowed = new Set<number>();
+  let best: { result: BevelKernelResult; facing: number } | null = null;
+  let current = first;
+  for (const factor of RELIEF_FACTORS) {
+    // counted from here, not from the first try: a result that crosses itself cannot be exported, and
+    // the retries it went through first (up to a few seconds) are no reason to give it up; one round is always made
+    if (current !== first && now() - started > RELIEF_BUDGET_MS) break;
+    const m = current.mesh;
+    const points: Vec3[] = [];
+    const centre = (t: number): Vec3 => {
+      const out: Vec3 = [0, 0, 0];
+      for (let k = 0; k < 3; k++) for (let c = 0; c < 3; c++) out[c] += m.positions[m.indices[t * 3 + k] * 3 + c] / 3;
+      return out;
+    };
+    countSelfIntersections(m, (a, b) => {
+      if (points.length < 400) points.push(centre(a), centre(b));
+    });
+    if (points.length === 0) break;
+    let changed = false;
+    edgeIds.forEach((e, i) => {
+      const applied = current.appliedWidth[i];
+      if (!(applied > 0)) return;
+      const a = topo.v[e * 2] * 3;
+      const b = topo.v[e * 2 + 1] * 3;
+      const ab: Vec3 = [p[b] - p[a], p[b + 1] - p[a + 1], p[b + 2] - p[a + 2]];
+      const l2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+      let near = Infinity;
+      for (const q of points) {
+        const t = l2 > 0 ? Math.max(0, Math.min(1, ((q[0] - p[a]) * ab[0] + (q[1] - p[a + 1]) * ab[1] + (q[2] - p[a + 2]) * ab[2]) / l2)) : 0;
+        near = Math.min(near, Math.hypot(q[0] - p[a] - ab[0] * t, q[1] - p[a + 1] - ab[1] * t, q[2] - p[a + 2] - ab[2] * t));
+      }
+      if (!(near < RELIEF_REACH * applied)) return;
+      const cap = (applied * factor) / 0.98;
+      if (cap < caps[e]) {
+        caps[e] = cap;
+        narrowed.add(e);
+        changed = true;
+      }
+    });
+    if (!changed) break;
+    const next = bevelOnce(mesh, edgeIds, params, caps, { ...options, retries: false, capsAlways: true });
+    if (next.manifold && (next.selfIntersections ?? 0) === 0 && !next.warnings.some((w) => w.severity === 'error')) {
+      // sound and crossing nothing; one with triangles facing into the part is kept only until a
+      // round that has none (a later round narrows a little more)
+      const facing = next.warnings.some((w) => w.code === 'bevel.insideFacing') ? 1 : 0;
+      if (!best || facing < best.facing) {
+        let least = Infinity;
+        edgeIds.forEach((e, i) => {
+          if (narrowed.has(e) && next.appliedWidth[i] > 0) least = Math.min(least, next.appliedWidth[i]);
+        });
+        next.warnings.push({
+          code: 'bevel.narrowed',
+          severity: 'info',
+          message: `A corner crossed itself at ${formatMm(params.width)} mm, so ${narrowed.size} edge${narrowed.size === 1 ? '' : 's'} around it ${narrowed.size === 1 ? 'is' : 'are'} narrower${Number.isFinite(least) ? ` (down to ${formatMm(least)} mm)` : ''}; the rest of the bevel keeps its width.`,
+        });
+        best = { result: next, facing };
+      }
+      if (facing === 0) break;
+      // still crossing nothing: the next round targets the triangles that face into the part
+      continue;
+    }
+    if (!next.manifold || next.warnings.some((w) => w.code === 'bevel.boolean')) break;
+    current = next;
+  }
+  return best ? best.result : null;
+}
+
 function bevelOnce(
   mesh: MeshData,
   edgeIds: Uint32Array,
@@ -983,6 +1122,10 @@ function bevelOnce(
   );
   if (!wantCorners) plan.blends.length = 0;
   const { appliedWidth } = plan;
+  // the narrowest bevel there is: the cleanup's limits shrink with it, below 0.05 mm
+  let narrowest = requested;
+  for (const w of appliedWidth) if (w > 1e-9 && w < narrowest) narrowest = w;
+  const sliverScale = Math.max(0.02, Math.min(1, narrowest / SLIVER_SCALE_WIDTH));
   let chains = linkChains(plan.sweeps);
 
   const concaveCount = plan.sweeps.filter((s) => s.concave).length;
@@ -1035,7 +1178,11 @@ function bevelOnce(
     warnings.push({
       code: 'bevel.mixedCorner',
       severity: 'info',
-      message: `${plan.mixedNodes} corner${plan.mixedNodes === 1 ? '' : 's'} mix outside and inside bevels; they are mitred, not blended.`,
+      message:
+        `${plan.mixedNodes} corner${plan.mixedNodes === 1 ? '' : 's'} mix outside and inside bevels; they are mitred, not blended.` +
+        (plan.saddleNodes > 0
+          ? ` At ${plan.saddleNodes === plan.mixedNodes ? (plan.saddleNodes === 1 ? 'it' : 'all of them') : `${plan.saddleNodes} of them`} the inside fillets stop short of the vertex.`
+          : ''),
     });
   }
 
@@ -1274,7 +1421,7 @@ function bevelOnce(
 
     let cleaned: CleanupResult;
     try {
-      cleaned = cleanup(raw, volumeBefore, instance, stitchStep, options.slivers !== false, {
+      cleaned = cleanup(raw, volumeBefore, instance, stitchStep, options.slivers !== false ? { scale: sliverScale } : null, {
         volume: LOOSE_FRAGMENT * requested ** 3,
         source: () => {
           baseShells(cached);

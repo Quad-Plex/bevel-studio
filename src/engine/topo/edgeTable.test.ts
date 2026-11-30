@@ -27,7 +27,10 @@ function countFlags(flags: Uint8Array, mask: number): number {
   return count;
 }
 
-/** O(E²) reference implementation of the maxWidth definition. */
+/**
+ * O(E²) reference implementation of the maxWidth definition. An edge between coplanar faces (the
+ * diagonal of a triangulated face) is no obstacle to another edge's width.
+ */
 function bruteForceMaxWidth(mesh: MeshData, table: EdgeTable): Float32Array {
   const edgeCount = table.count;
   const out = new Float32Array(edgeCount);
@@ -75,6 +78,7 @@ function bruteForceMaxWidth(mesh: MeshData, table: EdgeTable): Float32Array {
       const fa = table.v[f * 2];
       const fb = table.v[f * 2 + 1];
       if (fa === a || fa === b || fb === a || fb === b) continue;
+      if (table.dihedral[f] < 0.5 && !(table.flags[f] & (EDGE_BOUNDARY | EDGE_NON_MANIFOLD))) continue;
       const dx = mid[f * 3] - mid[e * 3];
       const dy = mid[f * 3 + 1] - mid[e * 3 + 1];
       const dz = mid[f * 3 + 2] - mid[e * 3 + 2];
@@ -140,10 +144,10 @@ describe('cube classification', () => {
   it('uses the exact per-edge maxWidth formula, not a global minimum', () => {
     const table = buildEdgeTable(makeCube(10));
     const distinct = [...new Set(Array.from(table.maxWidth, (value) => value.toFixed(4)))].sort();
-    // 12 cube edges: half the nearest non-incident midpoint distance (5 or
-    // 2.5·√3); 6 face diagonals: 2.5·√2. All are bounded by the incident-edge
-    // term 0.5 × 10 = 5.
-    expect(distinct).toEqual(['3.5355', '4.3301', '5.0000']);
+    // 12 cube edges: half the nearest non-incident midpoint distance (5 or 2.5·√3), the 6 face
+    // diagonals (coplanar faces: no obstacle to others) among them; all are bounded by the
+    // incident-edge term 0.5 × 10 = 5.
+    expect(distinct).toEqual(['4.3301', '5.0000']);
     for (let e = 0; e < table.count; e++) {
       expect(Number.isFinite(table.maxWidth[e])).toBe(true);
       expect(table.maxWidth[e]).toBeGreaterThanOrEqual(0);

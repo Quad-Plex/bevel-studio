@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cleanSlivers } from './slivers';
+import { cleanSlivers, SLIVER_ALTITUDE } from './slivers';
 import { makeCube } from '../repair/testMeshes';
 
 function signedVolume(positions: ArrayLike<number>, indices: ArrayLike<number>): number {
@@ -82,6 +82,87 @@ describe('cleanSlivers', () => {
       }
     }
     expect([...edge.values()].every((n) => n === 2)).toBe(true);
+  });
+
+  it('merges a triangle of no area with the two beside it, leaving the surface exactly where it was (a T-junction on a cube)', () => {
+    // A corner M on the cube's top-right edge splits the top face's triangle in two, and a triangle of
+    // no area (5, 6, M) closes the T-junction against the right face. Nothing can be flipped (the
+    // right face's triangle is across the long edge and the two new ones would be as thin) or
+    // collapsed (no short edge); the three become the one they were.
+    const cube = makeCube(10);
+    const positions = new Float32Array(cube.positions.length + 3);
+    positions.set(cube.positions);
+    positions.set([10, 5, 10], cube.positions.length); // vertex 8, on the edge 5 - 6
+    const indices: number[] = [];
+    for (let t = 0; t < cube.indices.length / 3; t++) {
+      const tri = Array.from(cube.indices.slice(t * 3, t * 3 + 3));
+      if ([...tri].sort().join(',') === '4,5,6') indices.push(4, 5, 8, 4, 8, 6, 5, 6, 8);
+      else indices.push(...tri);
+    }
+    expect(indices.length / 3).toBe(14);
+    expect(Array.from({ length: 14 }, (_, t) => altitude(positions, indices, t)).filter((h) => h < 1e-9).length).toBe(1);
+    const result = cleanSlivers(positions, indices, null);
+    expect(result).not.toBeNull();
+    expect(result!.merged).toBe(1);
+    expect(result!.flipped).toBe(0);
+    expect(result!.collapsed).toBe(0);
+    expect(result!.indices.length / 3).toBe(12);
+    expect(result!.positions.length / 3).toBe(8); // the corner is gone
+    expect(signedVolume(result!.positions, result!.indices)).toBeCloseTo(1000, 9);
+    for (let t = 0; t < 12; t++) expect(altitude(result!.positions, result!.indices, t)).toBeGreaterThan(1);
+    const edge = new Map<string, number>();
+    for (let t = 0; t < result!.indices.length; t += 3) {
+      for (let k = 0; k < 3; k++) {
+        const a = result!.indices[t + k];
+        const b = result!.indices[t + ((k + 1) % 3)];
+        const key = a < b ? `${a}_${b}` : `${b}_${a}`;
+        edge.set(key, (edge.get(key) ?? 0) + 1);
+      }
+    }
+    expect([...edge.values()].every((n) => n === 2)).toBe(true);
+  });
+
+  it('gives a triangle of no area one by moving its middle corner a few micrometres when nothing else can be done', () => {
+    // b is exactly on a-c, five triangles meet at it (no merge), and the triangle across a-c is itself a
+    // sliver (d 10 µm off the line), so a flip would only make another of the same: the corner is moved.
+    const positions = new Float32Array([0, 0, 0, 5, 0, 0, 10, 0, 0, 5, -0.00001, 0, 7, 5, 0, 2, 4, 0]);
+    const [A, B, C, D, P, Q] = [0, 1, 2, 3, 4, 5];
+    // (a, c, b) has no area; (a, d, c) is across it; (a, b, q), (b, p, q) and (b, c, p) are the face above
+    const mesh = new Uint32Array([A, C, B, A, D, C, A, B, Q, B, P, Q, B, C, P]);
+    expect(altitude(positions, mesh, 0)).toBeLessThan(1e-9);
+    const result = cleanSlivers(positions, mesh, null);
+    expect(result).not.toBeNull();
+    expect(result!.nudged).toBe(1);
+    expect(result!.merged).toBe(0);
+    expect(altitude(result!.positions, result!.indices, 0)).toBeGreaterThan(4e-6);
+    // the corner moved up, toward the face beside it, by a few micrometres and no more
+    const corner = Array.from({ length: result!.positions.length / 3 }, (_, i) => Array.from(result!.positions.slice(i * 3, i * 3 + 3))).filter((v) => Math.abs(v[0] - 5) < 1e-6 && v[1] > 0);
+    expect(corner.length).toBe(1);
+    expect(corner[0][1]).toBeGreaterThanOrEqual(1e-5 - 1e-9);
+    expect(corner[0][1]).toBeLessThan(1e-4);
+  });
+
+  it('only merges and nudges at level 0, and scales its limits down for a narrow bevel', () => {
+    // the first sliver of this file: a flip at the full level, nothing at level 0
+    const positions = new Float32Array([0, 0, 0, 10, 0, 0, 5, -0.0002, 0, 5, 5, 0]);
+    const indices = new Uint32Array([0, 2, 1, 0, 1, 3]);
+    expect(cleanSlivers(positions, indices, null, SLIVER_ALTITUDE, 1, 2)!.flipped).toBe(1);
+    expect(cleanSlivers(positions, indices, null, SLIVER_ALTITUDE, 1, 0)).toBeNull();
+    // the cube's two needles, 0.5 µm apart: collapsed at the full limits, left alone by those of a 0.001 mm bevel
+    const cube = makeCube(10);
+    const p2 = new Float32Array(cube.positions.length + 6);
+    p2.set(cube.positions);
+    p2.set([10, 5, 10, 10, 5.0005, 10], cube.positions.length);
+    const i2: number[] = [];
+    for (let t = 0; t < cube.indices.length / 3; t++) {
+      const tri = Array.from(cube.indices.slice(t * 3, t * 3 + 3));
+      const key = [...tri].sort().join(',');
+      if (key === '4,5,6') i2.push(4, 5, 8, 4, 8, 9, 4, 9, 6);
+      else if (key === '1,5,6') i2.push(1, 6, 9, 1, 9, 8, 1, 8, 5);
+      else i2.push(...tri);
+    }
+    expect(cleanSlivers(p2, i2, null, SLIVER_ALTITUDE, 1, 2)!.collapsed).toBe(1);
+    expect(cleanSlivers(p2, i2, null, SLIVER_ALTITUDE * 0.001, 0.001, 2)).toBeNull();
   });
 
   it('leaves a mesh without slivers alone', () => {

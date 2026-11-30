@@ -88,6 +88,8 @@ const NEAR_NODES = 3;
 const SHORT_EDGE = 0.02;
 /** How far, as a fraction of the radius, a sweep reaches into the blend it meets. */
 const RING_OVERLAP = 0.002;
+/** An inside fillet stops this many radii short of a vertex where three or more outside and inside edges meet. */
+const SADDLE_BACK = 2.5;
 /** A ring plane behind the node is followed up to this many radii past it. */
 const RING_BEHIND = 3;
 /** The sweep reaches this far (radii) past a ring plane behind the node, so the trim cuts a real face. */
@@ -206,6 +208,8 @@ export interface BevelPlan {
   micro: number;
   narrow: number;
   mixedNodes: number;
+  /** vertices where three or more outside and three or more inside edges meet: the inside fillets stop short of them */
+  saddleNodes: number;
   /** where those corners are and what meets there, for diagnostics (e.g. `(6.0, 6.0, 6.0) cc90* cx90* cx90`, * = beveled) */
   mixedCorners: string[];
   /** irregularity scale used for this request */
@@ -494,6 +498,7 @@ function planOnce(
   // Mitre-trimmed, the chain was cut off a hair short of the plane, and its tie-in
   // with the wall ended in a flap 0.06 mm wide against the blend (hook tip, 2.4 mm).
   const ringPastEnd = new Set<string>();
+  const saddleNodes = new Set<number>();
   // the continuation's end at the node past the short edge: how far from it the ring plane is
   const carryEase = new Map<number, { node: number; at: number; radius: number }>();
   if (hint) {
@@ -1005,6 +1010,16 @@ function planOnce(
           dot(f.dir, dirOut) < -COS_CONTINUE,
       );
       const blended = blendNodes.has(node);
+      // Where three or more outside and three or more inside edges meet (the inner vertices of a
+      // stella octangula: four and four) nothing here can round the corner as the ball would. The
+      // outside cuts are subtracted last, so near the vertex they bite the inside fillets, which
+      // were left as slits and blades 0.08 mm thick. The fillets stop `SADDLE_BACK` radii short of
+      // the vertex instead, at a flat end, and the rounded ridges run to it alone.
+      const saddle = (() => {
+        const active = list.filter((f) => f.job);
+        const inside = active.filter((f) => f.concave).length;
+        return inside >= 3 && active.length - inside >= 3;
+      })();
       let taper = false;
       if (taperMode === 'none') taper = false;
       else if (blended) taper = false;
@@ -1028,6 +1043,11 @@ function planOnce(
         // how far past the node the sweep has to run to reach a ring plane behind it
         let beyond = 0;
         const blend = blended ? blendByNode.get(node) : undefined;
+        if (!blend && saddle && concave && SADDLE_BACK * r < 0.4 * L) {
+          ringOffset[end] = SADDLE_BACK * r;
+          ringAt = add(point, mul(dirOut, SADDLE_BACK * r - RING_OVERLAP * r));
+          saddleNodes.add(node);
+        }
         if (blend?.frame) {
           const offset = ringAlong(blend.frame, point, dirOut);
           if (offset !== null) {
@@ -1412,6 +1432,7 @@ function planOnce(
       micro,
       narrow,
       mixedNodes: mixedCorners.length,
+      saddleNodes: saddleNodes.size,
       mixedCorners,
       microLength: mu,
     },

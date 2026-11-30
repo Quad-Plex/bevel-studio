@@ -11,6 +11,16 @@
  *  - Flipping the long edge of a sliver (p, q), the one opposite its middle corner `r`, to
  *    join `r` to the corner `s` across it replaces the sliver and its neighbour by two sound
  *    triangles over the same quadrilateral. No vertex is added, removed or moved.
+ *  - A triangle of no area at all (three corners exactly in a line, which a T-junction closed by
+ *    the boolean leaves) whose middle corner has only the two triangles of the face beside it:
+ *    the three become one triangle over the same surface, and the corner is gone. Nothing is
+ *    moved or made thin, which a flip or a collapse could not promise (a flip of one leaves a
+ *    triangle as thin as the neighbour it was cut from).
+ *  - Last, a triangle still of no area (its neighbours are slivers too, and nothing may move by what
+ *    a collapse or a flip would take) has its middle corner moved a few single-precision steps (10 µm
+ *    at the least, each corner by its own multiple of it, so that a run of them along one line does not
+ *    stay on it) toward the far corner of a sound triangle beside it: the triangle has an area an STL
+ *    keeps, and the part changes by a hundred-millionth of a cubic millimetre.
  *  - A needle (two long edges and one of a few microns, whose tip is two corners all but on
  *    one another) cannot be flipped into anything sounder, so its short edge is collapsed:
  *    the two corners merge, at the one that belongs to the part's own surface when there is
@@ -34,6 +44,11 @@ const PINNED_EDGE = 0.01;
 /** A collapse may turn a triangle no further than this (cosine of the angle). */
 const TURN_COS = 0.25;
 
+/** A triangle whose smallest altitude (mm) is below this has no area to speak of: its corners are in a line. */
+const DEGENERATE_ALTITUDE = 1e-7;
+/** The least a corner is moved to give a triangle of no area one (mm). */
+const NUDGE_MIN = 1e-5;
+
 export interface SliverResult {
   positions: Float32Array;
   indices: Uint32Array;
@@ -41,6 +56,10 @@ export interface SliverResult {
   keep: Uint8Array;
   flipped: number;
   collapsed: number;
+  /** triangles of no area merged away with the two beside them */
+  merged: number;
+  /** triangles of no area given one by moving a corner a few micrometres */
+  nudged: number;
 }
 
 const sub = (a: V3, b: V3): V3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -59,14 +78,25 @@ function shape(a: V3, b: V3, c: V3): { height: number; normal: V3 | null } {
 /**
  * Take the slivers out of an indexed mesh. `bevel[t]` is 1 for the triangles a cutter made
  * and 0 for the part's own (null: all are free to move). Returns null when there is nothing
- * to do.
+ * to do. `scale` shrinks the needle and pinned-edge limits for a bevel narrower than the slivers
+ * are small (the caller passes `altitude` scaled the same way): at a width of 0.02 mm the
+ * triangles of the bevel's own strip are as thin as the limits, and the cleanup took the bevel off.
+ * `level` 2 is all of it; 1 leaves the needles' short edges alone; 0 only merges and nudges (the flips
+ * across the warped quads of a twisted part change the surface by a little, and a bevel narrower
+ * than that has no volume to spare).
  */
 export function cleanSlivers(
   positions: ArrayLike<number>,
   indices: ArrayLike<number>,
   bevel: ArrayLike<number> | null,
   altitude = SLIVER_ALTITUDE,
+  scale = 1,
+  level: 0 | 1 | 2 = 2,
 ): SliverResult | null {
+  const collapse = level >= 2;
+  const flips = level >= 1;
+  const needleEdge = NEEDLE_EDGE * scale;
+  const pinnedEdge = PINNED_EDGE * scale;
   const T = indices.length / 3;
   const V = positions.length / 3;
   // the edge keys below hold two vertex ids in one double
@@ -120,8 +150,90 @@ export function cleanSlivers(
   };
   for (let t = 0; t < T; t++) for (let k = 0; k < 3; k++) add(tri[t * 3 + k], tri[t * 3 + ((k + 1) % 3)], t);
 
+  // --- triangles of no area -----------------------------------------------------------
+  let merged = 0;
+  const mergePass = (): boolean => {
+    const bad: number[] = [];
+    for (let t = 0; t < T; t++) if (alive[t] && heightOf(t) < DEGENERATE_ALTITUDE) bad.push(t);
+    if (bad.length === 0) return false;
+    // the triangles at each middle corner, counted once for all of them
+    const corners = new Set<number>();
+    const middleOf = new Map<number, number>();
+    for (const t of bad) {
+      const lengths = [0, 1, 2].map((k) => len(sub(point(tri[t * 3 + ((k + 1) % 3)]), point(tri[t * 3 + k]))));
+      let k = 0;
+      for (let i = 1; i < 3; i++) if (lengths[i] > lengths[k]) k = i;
+      const middle = tri[t * 3 + ((k + 2) % 3)];
+      middleOf.set(t, middle);
+      corners.add(middle);
+    }
+    const at = new Map<number, number[]>();
+    for (let t = 0; t < T; t++) {
+      if (!alive[t]) continue;
+      for (let k = 0; k < 3; k++) {
+        const v = tri[t * 3 + k];
+        if (!corners.has(v)) continue;
+        const list = at.get(v);
+        if (list) list.push(t);
+        else at.set(v, [t]);
+      }
+    }
+    let changed = false;
+    for (const t of bad) {
+      if (!alive[t]) continue;
+      const b = middleOf.get(t)!;
+      const around = (at.get(b) ?? []).filter((o) => alive[o]);
+      if (around.length !== 3 || !around.includes(t)) continue;
+      // the degenerate triangle runs (c, a, b) with its long edge c -> a; the face beside it
+      // has b -> a on one triangle and c -> b on the other
+      let k = 0;
+      const lengths = [0, 1, 2].map((i) => len(sub(point(tri[t * 3 + ((i + 1) % 3)]), point(tri[t * 3 + i]))));
+      for (let i = 1; i < 3; i++) if (lengths[i] > lengths[k]) k = i;
+      const c = tri[t * 3 + k];
+      const a = tri[t * 3 + ((k + 1) % 3)];
+      const directed = (o: number, from: number, to: number): number => {
+        for (let i = 0; i < 3; i++) if (tri[o * 3 + i] === from && tri[o * 3 + ((i + 1) % 3)] === to) return tri[o * 3 + ((i + 2) % 3)];
+        return -1;
+      };
+      let x = -1;
+      let y = -1;
+      let p = -1;
+      for (const o of around) {
+        if (o === t) continue;
+        const px = directed(o, b, a);
+        const py = directed(o, c, b);
+        if (px >= 0) {
+          x = o;
+          p = px;
+        } else if (py >= 0) y = o;
+      }
+      if (x < 0 || y < 0 || p < 0 || directed(y, c, b) !== p || p === a || p === c) continue;
+      // the corner has to lie between the other two, on their line
+      if (!(dot(sub(point(a), point(b)), sub(point(c), point(b))) < 0)) continue;
+      // the one triangle (a, p, c) keeps the face the way it faced
+      const own = shape(point(a), point(p), point(c));
+      const before = shape(point(b), point(a), point(p));
+      if (!own.normal || (before.normal && dot(own.normal, before.normal) < 0.5)) continue;
+      if (edge.has(keyOf(a, p)) && (edge.get(keyOf(a, p)) ?? []).some((o) => o !== x && (tri[o * 3] === a || tri[o * 3 + 1] === a || tri[o * 3 + 2] === a) && (tri[o * 3] === c || tri[o * 3 + 1] === c || tri[o * 3 + 2] === c))) continue;
+      for (const [o, u, v] of [[t, c, a], [t, a, b], [t, b, c], [x, b, a], [x, a, p], [x, p, b], [y, c, b], [y, b, p], [y, p, c]] as [number, number, number][]) remove(u, v, o);
+      tri[x * 3] = a;
+      tri[x * 3 + 1] = p;
+      tri[x * 3 + 2] = c;
+      alive[t] = 0;
+      alive[y] = 0;
+      add(a, p, x);
+      add(p, c, x);
+      add(c, a, x);
+      merged++;
+      changed = true;
+    }
+    return changed;
+  };
+  for (let pass = 0; pass < 4 && mergePass(); pass++);
+
   let flipped = 0;
   const flipPass = (): boolean => {
+    if (!flips) return false;
     let changed = false;
     for (let t = 0; t < T; t++) {
       if (!alive[t]) continue;
@@ -194,7 +306,7 @@ export function cleanSlivers(
   let collapsed = 0;
   const needles: number[] = [];
   for (let t = 0; t < T; t++) if (alive[t] && heightOf(t) < altitude) needles.push(t);
-  if (needles.length > 0) {
+  if (needles.length > 0 && collapse) {
     const core = new Set<number>();
     for (const t of needles) for (let k = 0; k < 3; k++) core.add(tri[t * 3 + k]);
     const around = new Map<number, number[]>();
@@ -236,7 +348,7 @@ export function cleanSlivers(
       const ends = [0, 1, 2].map((i) => [tri[t * 3 + i], tri[t * 3 + ((i + 1) % 3)]]);
       const lengths = ends.map(([x, y]) => len(sub(point(x), point(y))));
       for (let i = 1; i < 3; i++) if (lengths[i] < lengths[k]) k = i;
-      if (!(lengths[k] <= NEEDLE_EDGE)) continue;
+      if (!(lengths[k] <= needleEdge)) continue;
       const [a, b] = ends[k];
       const both = (edge.get(keyOf(a, b)) ?? []).slice();
       if (both.length !== 2) continue;
@@ -253,7 +365,7 @@ export function cleanSlivers(
       if (common !== 2) continue;
       const pinnedA = isPinned(a);
       const pinnedB = isPinned(b);
-      if (pinnedA && pinnedB && !(lengths[k] <= PINNED_EDGE)) continue;
+      if (pinnedA && pinnedB && !(lengths[k] <= pinnedEdge)) continue;
       const pa = point(a);
       const pb = point(b);
       const halfway: V3 = [(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2, (pa[2] + pb[2]) / 2];
@@ -302,9 +414,84 @@ export function cleanSlivers(
       collapsed++;
     }
     // the collapses may have left corners in a line: flip those away
-    if (collapsed > 0) for (let pass = 0; pass < 4 && flipPass(); pass++);
+    if (collapsed > 0) {
+      for (let pass = 0; pass < 4 && mergePass(); pass++);
+      for (let pass = 0; pass < 4 && flipPass(); pass++);
+    }
   }
-  if (flipped === 0 && collapsed === 0) return null;
+
+  // --- what is still flat ---------------------------------------------------------------
+  let nudged = 0;
+  {
+    const still: number[] = [];
+    for (let t = 0; t < T; t++) if (alive[t] && heightOf(t) < DEGENERATE_ALTITUDE) still.push(t);
+    const middles = new Map<number, number>(); // triangle -> its middle corner
+    for (const t of still) {
+      const lengths = [0, 1, 2].map((k) => len(sub(point(tri[t * 3 + ((k + 1) % 3)]), point(tri[t * 3 + k]))));
+      let k = 0;
+      for (let i = 1; i < 3; i++) if (lengths[i] > lengths[k]) k = i;
+      middles.set(t, tri[t * 3 + ((k + 2) % 3)]);
+    }
+    // the sound triangles round each middle corner (a fan of triangles of no area has none beside it)
+    const wanted = new Set(middles.values());
+    const sound = new Map<number, number[]>();
+    if (wanted.size > 0) {
+      for (let t = 0; t < T; t++) {
+        if (!alive[t] || heightOf(t) < DEGENERATE_ALTITUDE) continue;
+        for (let k = 0; k < 3; k++) {
+          const v = tri[t * 3 + k];
+          if (!wanted.has(v)) continue;
+          const list = sound.get(v);
+          if (list) list.push(t);
+          else sound.set(v, [t]);
+        }
+      }
+    }
+    const moved = new Set<number>();
+    for (const t of still) {
+      const b = middles.get(t)!;
+      if (moved.has(b)) continue;
+      const lengths = [0, 1, 2].map((k) => len(sub(point(tri[t * 3 + ((k + 1) % 3)]), point(tri[t * 3 + k]))));
+      let k = 0;
+      for (let i = 1; i < 3; i++) if (lengths[i] > lengths[k]) k = i;
+      const c = tri[t * 3 + k];
+      const a = tri[t * 3 + ((k + 1) % 3)];
+      const pc = point(c);
+      const line = sub(point(a), pc);
+      const l = len(line);
+      if (!(l > 0)) continue;
+      const along: V3 = [line[0] / l, line[1] / l, line[2] / l];
+      const pb = point(b);
+      // the far corner, off the line, of the sound triangle that reaches farthest from it
+      let best: V3 | null = null;
+      let far = 0;
+      for (const o of sound.get(b) ?? []) {
+        for (let i = 0; i < 3; i++) {
+          const w = tri[o * 3 + i];
+          if (w === b) continue;
+          const off = sub(point(w), pb);
+          const reach = dot(off, along);
+          const perp: V3 = [off[0] - along[0] * reach, off[1] - along[1] * reach, off[2] - along[2] * reach];
+          if (len(perp) > far) {
+            far = len(perp);
+            best = perp;
+          }
+        }
+      }
+      if (!best || !(far > 0)) continue;
+      let reach = 0;
+      for (const v of [pb, pc, point(a)]) for (let i = 0; i < 3; i++) reach = Math.max(reach, Math.abs(v[i]));
+      // Each corner by its own distance (1 to 4 times the least, from the golden ratio): corners of a run
+      // along one line that all moved alike would still be on a line.
+      const step = Math.max(NUDGE_MIN, 8 * 1.2e-7 * reach) * (1 + 3 * ((b * 0.6180339887498949) % 1));
+      pos[b * 3] = pb[0] + (best[0] / far) * step;
+      pos[b * 3 + 1] = pb[1] + (best[1] / far) * step;
+      pos[b * 3 + 2] = pb[2] + (best[2] / far) * step;
+      moved.add(b);
+      nudged++;
+    }
+  }
+  if (flipped === 0 && collapsed === 0 && merged === 0 && nudged === 0) return null;
 
   // --- compact ------------------------------------------------------------------------
   const remap = new Int32Array(V).fill(-1);
@@ -321,5 +508,5 @@ export function cleanSlivers(
       outIndices.push(remap[v]);
     }
   }
-  return { positions: Float32Array.from(outPositions), indices: Uint32Array.from(outIndices), keep: alive, flipped, collapsed };
+  return { positions: Float32Array.from(outPositions), indices: Uint32Array.from(outIndices), keep: alive, flipped, collapsed, merged, nudged };
 }

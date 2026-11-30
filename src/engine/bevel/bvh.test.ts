@@ -63,4 +63,38 @@ describe('inside-facing triangles', () => {
     };
     expect(countInsideFacingFast(skinned)).toBe(countInsideFacing(skinned));
   });
+
+  /** The mesh `b` joined to `a` as a shell of its own: its vertices are not shared with `a`'s. */
+  const together = (a: MeshData, b: MeshData, at: [number, number, number] = [0, 0, 0], inward = false): MeshData => {
+    const n = a.positions.length / 3;
+    const moved = Float32Array.from(b.positions, (x, i) => x + at[i % 3]);
+    const faces = Uint32Array.from(b.indices, (x) => x + n);
+    if (inward) for (let t = 0; t < faces.length; t += 3) [faces[t + 1], faces[t + 2]] = [faces[t + 2], faces[t + 1]];
+    return { positions: Float32Array.from([...a.positions, ...moved]), indices: Uint32Array.from([...a.indices, ...faces]) };
+  };
+
+  it('does not read a body that touches this one as its inside (two blocks that share a face)', () => {
+    // A rod resting on a plate, a block set against another: the test point 2 µm in front of a
+    // triangle at the contact is inside the other body, and the triangle read as facing into
+    // the part (4 of 24 here, one warning in the app for a rod resting on a plate).
+    const touching = together(cube(10), cube(10), [10, 0, 0]);
+    expect(countInsideFacing(touching)).toBe(0);
+    expect(countInsideFacingFast(touching)).toBe(0);
+    // and one that overlaps it is judged shell by shell too
+    const overlapping = together(cube(10), cube(10), [6, 3, 2]);
+    expect(countInsideFacing(overlapping)).toBe(0);
+    expect(countInsideFacingFast(overlapping)).toBe(0);
+  });
+
+  it('expects the wall of a cavity to be crossed an odd number of times from its front', () => {
+    const hollow = together(cube(20), cube(8), [6, 6, 6], true);
+    expect(countInsideFacing(hollow)).toBe(0);
+    expect(countInsideFacingFast(hollow)).toBe(0);
+    // one wall triangle of the cavity turned round faces into the solid, and is found
+    const flipped = { positions: hollow.positions, indices: Uint32Array.from(hollow.indices) };
+    const t = 12 * 3 + 3;
+    [flipped.indices[t + 1], flipped.indices[t + 2]] = [flipped.indices[t + 2], flipped.indices[t + 1]];
+    expect(countInsideFacing(flipped)).toBeGreaterThan(0);
+    expect(countInsideFacingFast(flipped)).toBe(countInsideFacing(flipped));
+  });
 });
