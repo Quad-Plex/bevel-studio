@@ -1181,7 +1181,7 @@ function bevelOnce(
       message:
         `${plan.mixedNodes} corner${plan.mixedNodes === 1 ? '' : 's'} mix outside and inside bevels; they are mitred, not blended.` +
         (plan.saddleNodes > 0
-          ? ` At ${plan.saddleNodes === plan.mixedNodes ? (plan.saddleNodes === 1 ? 'it' : 'all of them') : `${plan.saddleNodes} of them`} the inside fillets stop short of the vertex.`
+          ? ` At ${plan.saddleNodes === plan.mixedNodes ? (plan.saddleNodes === 1 ? 'it' : 'all of them') : `${plan.saddleNodes} of them`} the inside fillets fade out short of the vertex.`
           : ''),
     });
   }

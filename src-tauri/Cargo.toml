@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.10.0"
+version = "0.10.1"
 description = "Local-first STL bevel editor for printable models"
 authors = ["Bevel Studio contributors"]
 license = "MIT"

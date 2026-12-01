@@ -143,10 +143,14 @@ either is given up (`lost`), not retried.
    later edge of the chain; mitre-trimmed at the node, the chain's lower arc was
    missing between the two planes and its tie-in ended in a flap. Where the clamp has ramped the radius by that plane, the sweep
    starts there at the blend's own radius instead of being cut. Where three or more outside and three or more inside edges meet (the inner vertices of
-   a stella octangula), the inside fillets stop 2.5 radii short of the vertex (`SADDLE_BACK`)
-   at a flat end: the outside cuts are subtracted last and bit them there into slits and blades
-   0.08 mm thick, and nothing here rounds such a vertex as the ball would (the Minkowski
-   operations of Manifold take seconds and 70 000 triangles on a 24-triangle part). Two more corner
+   a stella octangula), the inside fillets fade out before the vertex: each is cut off 2 radii short of it
+   (`SADDLE_BACK`, at most 0.4 of the edge, `SADDLE_REACH`) and its radius grows from nothing back to the full
+   one over 2 more (`SADDLE_FADE`). The outside cuts are subtracted last and bit the fillets there into slits and
+   blades 0.08 mm thick, and a flat end left blocks the size of the fillet standing against the rounded rim.
+   The setback is capped, not dropped, for an edge short against its radius: where it was dropped the slits came
+   back as thorns along the ridges (a field of pits 5 mm across at a radius of 0.8 mm). Nothing here rounds such
+   a vertex as the ball would (the Minkowski operations of Manifold take seconds and 70 000 triangles on a
+   24-triangle part). Two more corner
    cases are planned here. A *wrap*: two outside rims of the same dihedral that
    turn a corner over an unselected inside edge end on the plane through the
    node and a revolved section (`buildWrap`) carries the bevel round the corner
@@ -234,7 +238,9 @@ either is given up (`lost`), not retried.
    the cube of the width (see above); a shell that is closed is judged by its own triangles
    only when its triangles are tested for facing into the part, so a body resting on it (a rod
    on a plate) does not count, and a triangle counts only if the test is wrong 2 µm and 0.2 µm in
-   front of it (a crevice thinner than the first is not a defect). A result that crosses itself
+   front of it (a crevice thinner than the first is not a defect) and no other surface lies within
+   25 µm of it, in front through the solid or behind (a skin or crevice with no volume, left where two
+   bevels all but coincide). A result that crosses itself
    is then made again with only the edges near the crossings capped (up to four rounds, each
    a little tighter, counted from when it starts and at most four seconds), which is part of the
    kernel and not turned off by `narrowing: false`; the rest of the bevel keeps its width. Two
@@ -254,7 +260,9 @@ tiny steps, far-from-origin and micro parts) and damaged variants of simple part
 (holes, T-junctions, noise between corners, inside-out, overlapping and nested
 shells, `nan`), taken through the app's own import path and scored on what the export
 gate cannot see: geometry changed far from the selection, geometry missing,
-creases off the surface, slivers, and removed volume that falls as the width grows.
+creases off the surface, slivers, thin sheets (area with under a fifth of the width of solid behind it,
+beyond what the source had: the fins and thorns a watertight, crossing-free result can still carry) and removed
+volume that falls as the width grows.
 
 ## Reference acceptance
 

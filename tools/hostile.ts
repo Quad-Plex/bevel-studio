@@ -11,6 +11,9 @@
  *   missing     furthest a source vertex far from every selected edge lies from the result
  *   stray       result edges that crease sharply nowhere near a source feature
  *   slivers     result triangles thinner than 0.5 µm / degenerate ones
+ *   thin        area of result triangles with under a fifth of the width of solid behind them,
+ *               beyond what the source had: fins, blades and thorns the cuts left standing, which a
+ *               watertight, crossing-free result can carry (a field of pits at 0.8 mm had 143 mm²)
  *   monotone    removed volume must not fall when the width grows
  *
  *   npx tsx tools/hostile.ts                       everything
@@ -30,6 +33,7 @@ import { parseStl } from '../src/engine/io/stl';
 import { analyzeMesh, analyzeParsedStl } from '../src/engine/analyze';
 import { initKernel, bevelMesh, mergeShells, meshToStl } from '../src/engine/bevel/kernel';
 import { countInsideFacing } from '../src/engine/bevel/insideFacing';
+import { buildBvh, raycast } from '../src/engine/bevel/bvh';
 import { DEFAULT_BEVEL, EDGE_CONCAVE, EDGE_CONVEX, type MeshData } from '../src/engine/types';
 import { extraShapes } from './shapes-extra';
 
@@ -601,6 +605,36 @@ function triQuality(mesh: MeshData): { slivers: number; degenerate: number } {
   return { slivers, degenerate };
 }
 
+/**
+ * Area (mm²) of the triangles with less than `limit` mm of solid behind them, and of the whole mesh: a
+ * ray from just inside each triangle, along its inward normal, to the next surface. A fin or a thorn is
+ * all of it; the wedge under a rounded knife ridge is some, which is why the flag is on what the source
+ * did not have.
+ */
+function thinSheets(mesh: MeshData, limit: number): { thin: number; total: number } {
+  const bvh = buildBvh(mesh);
+  const { positions: p, indices: idx } = mesh;
+  const hit = { tri: -1 };
+  let thin = 0;
+  let total = 0;
+  for (let t = 0; t < idx.length / 3; t++) {
+    const a = idx[t * 3] * 3, b = idx[t * 3 + 1] * 3, c = idx[t * 3 + 2] * 3;
+    const e1: V3 = [p[b] - p[a], p[b + 1] - p[a + 1], p[b + 2] - p[a + 2]];
+    const e2: V3 = [p[c] - p[a], p[c + 1] - p[a + 1], p[c + 2] - p[a + 2]];
+    const n: V3 = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+    const l = Math.hypot(...n);
+    if (l < 1e-9) continue;
+    total += l / 2;
+    const u: V3 = [n[0] / l, n[1] / l, n[2] / l];
+    const ox = (p[a] + p[b] + p[c]) / 3 - u[0] * 1e-3;
+    const oy = (p[a + 1] + p[b + 1] + p[c + 1]) / 3 - u[1] * 1e-3;
+    const oz = (p[a + 2] + p[b + 2] + p[c + 2]) / 3 - u[2] * 1e-3;
+    const d = raycast(bvh, ox, oy, oz, -u[0], -u[1], -u[2], 1e3, new Set([t]), hit);
+    if (Number.isFinite(d) && d < limit) thin += l / 2;
+  }
+  return { thin, total };
+}
+
 /** Sharp interior edges of the result that sit nowhere near a source feature. */
 function strayCreases(mesh: MeshData, features: [V3, V3][], thresholdDeg: number, source: Grid): number {
   const { positions: p, indices: idx } = mesh;
@@ -712,6 +746,10 @@ function ingest(name: string, soup: Soup, bytes?: ArrayBuffer): Analyzed | null 
   }
 }
 
+/** The thin-sheet check (see the header) skips results bigger than this (a ray per triangle) and flags a share of the surface above this. */
+const THIN_MAX_TRIANGLES = 40_000;
+const THIN_FRACTION = Number(process.env.THIN_FRACTION ?? 0.03);
+
 function widthsFor(scale: number): number[] {
   const fractions = process.env.WIDTHS?.split(',').map(Number) ?? [0.1, 0.35, 0.9];
   return fractions.map((k) => +(k * scale).toFixed(4));
@@ -785,6 +823,14 @@ function survey(name: string, scale: number, a: Analyzed, intactVolume: number |
         const q = triQuality(r.mesh);
         if (q.degenerate > 0) flags.push(`degenerate×${q.degenerate}`);
         if (q.slivers > 0) flags.push(`slivers×${q.slivers}`);
+        if (r.mesh.indices.length / 3 <= THIN_MAX_TRIANGLES && !process.env.NOTHIN) {
+          const limit = 0.2 * width;
+          const out = thinSheets(r.mesh, limit);
+          if (out.thin > THIN_FRACTION * out.total) {
+            const extra = out.thin - thinSheets(a.mesh, limit).thin;
+            if (extra > THIN_FRACTION * out.total) flags.push(`thin×${extra.toFixed(0)}mm²(${((100 * extra) / out.total).toFixed(1)}%)`);
+          }
+        }
         const maxTurn = Math.max(0, ...sel.ids.map((id) => e.dihedral[id]));
         const threshold = Math.max(28, (2.4 * maxTurn) / segments);
         const unselectedFeatures = featureAll.filter(([f0, f1]) => !selSegs.some(([s0, s1]) => pointSeg(f0, s0, s1) < 1e-4 && pointSeg(f1, s0, s1) < 1e-4));

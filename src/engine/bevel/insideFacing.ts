@@ -9,6 +9,16 @@ import { buildBvh, raycast } from './bvh';
  */
 const FRONT_OFFSETS = [2e-3, 2e-4];
 
+/**
+ * A triangle with another surface this close (mm) in front of it, through the solid it is taken to face
+ * into, or behind it, lines a skin or a crevice with no volume (no nozzle prints 25 µm), not a membrane
+ * facing into the part. Two surfaces that all but coincide leave them, as where a rod rests exactly
+ * tangent on a plate and the bevels of the rod's rim and the plate's edge meet at the point of contact:
+ * a skin 6 µm thick against a gap of 2 µm (or one 8 to 22 µm thick over open air), a few triangles a
+ * third of a millimetre across, which the parity test took for inward-facing at every ray direction.
+ */
+const THIN_SHEET = 2.5e-2;
+
 interface Shells {
   /** shell of each triangle */
   of: Int32Array;
@@ -88,7 +98,7 @@ function shellsOf(m: MeshData): Shells {
  * has no crossing triangles. O(n²): returns -1 above `maxTriangles`, and skips
  * slivers (under 1e-2 mm², or thinner than 10 µm), which sit too close to their neighbours to test.
  */
-export function countInsideFacing(m: MeshData, maxTriangles = 2500): number {
+export function countInsideFacing(m: MeshData, maxTriangles = 2500, onBad?: (triangle: number) => void): number {
   const T = m.indices.length / 3;
   if (T > maxTriangles) return -1;
   const V: number[][][] = [];
@@ -133,7 +143,13 @@ export function countInsideFacing(m: MeshData, maxTriangles = 2500): number {
       }
       return hits % 2 !== shells.odd[own];
     });
-    if (wrong) bad++;
+    if (wrong) {
+      const centre = [0, 1, 2].map((k) => (p0[k] + p1[k] + p2[k]) / 3);
+      const along = (sign: number): number => nearestAlong(V, i, centre.map((x, k) => x + sign * nn[k] * 1e-6), nn.map((x) => sign * x), THIN_SHEET);
+      if (Number.isFinite(along(1)) || Number.isFinite(along(-1))) continue;
+      bad++;
+      onBad?.(i);
+    }
   }
   return bad;
 }
@@ -144,7 +160,7 @@ export function countInsideFacing(m: MeshData, maxTriangles = 2500): number {
  * for its hits one after another (a triangle already hit is skipped) instead of
  * testing every other triangle. The same triangles are skipped as slivers.
  */
-export function countInsideFacingFast(m: MeshData): number {
+export function countInsideFacingFast(m: MeshData, onBad?: (triangle: number) => void): number {
   const T = m.indices.length / 3;
   if (T === 0) return 0;
   const bvh = buildBvh(m);
@@ -192,7 +208,39 @@ export function countInsideFacingFast(m: MeshData): number {
         break;
       }
     }
-    if (wrong) bad++;
+    if (wrong) {
+      const cx = (p[a] + p[b] + p[c]) / 3;
+      const cy = (p[a + 1] + p[b + 1] + p[c + 1]) / 3;
+      const cz = (p[a + 2] + p[b + 2] + p[c + 2]) / 3;
+      const near = (sign: number): boolean =>
+        Number.isFinite(raycast(bvh, cx + sign * nn[0] * 1e-6, cy + sign * nn[1] * 1e-6, cz + sign * nn[2] * 1e-6, sign * nn[0], sign * nn[1], sign * nn[2], THIN_SHEET, new Set<number>([i]), hit)) && hit.tri >= 0;
+      if (near(1) || near(-1)) continue;
+      bad++;
+      onBad?.(i);
+    }
   }
   return bad;
+}
+
+/** Distance along `d` from `o` to the nearest of the triangles `V` except `skip` (Infinity beyond `limit`). */
+function nearestAlong(V: number[][][], skip: number, o: number[], d: number[], limit: number): number {
+  let best = Infinity;
+  for (let s = 0; s < V.length; s++) {
+    if (s === skip) continue;
+    const [q0, q1, q2] = V[s];
+    const f1 = [q1[0] - q0[0], q1[1] - q0[1], q1[2] - q0[2]];
+    const f2 = [q2[0] - q0[0], q2[1] - q0[1], q2[2] - q0[2]];
+    const h = [d[1] * f2[2] - d[2] * f2[1], d[2] * f2[0] - d[0] * f2[2], d[0] * f2[1] - d[1] * f2[0]];
+    const det = f1[0] * h[0] + f1[1] * h[1] + f1[2] * h[2];
+    if (Math.abs(det) < 1e-12) continue;
+    const sv = [o[0] - q0[0], o[1] - q0[1], o[2] - q0[2]];
+    const u = (sv[0] * h[0] + sv[1] * h[1] + sv[2] * h[2]) / det;
+    if (u < 0 || u > 1) continue;
+    const q = [sv[1] * f1[2] - sv[2] * f1[1], sv[2] * f1[0] - sv[0] * f1[2], sv[0] * f1[1] - sv[1] * f1[0]];
+    const v = (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]) / det;
+    if (v < 0 || u + v > 1) continue;
+    const t = (f2[0] * q[0] + f2[1] * q[1] + f2[2] * q[2]) / det;
+    if (t > 1e-9 && t < best) best = t;
+  }
+  return best < limit ? best : Infinity;
 }

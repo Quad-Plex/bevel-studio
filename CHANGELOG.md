@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.10.1] — 2026-12-01
+
 The six known issues of 0.10.0, worked through one by one on the shapes that showed them
 (`npm run hostile` and `npm run stress` with `SET=extra`, the real app, renders of every
 result). Four are fixed outright, the fins of the fifth are fixed and its vertex is not rounded
@@ -15,6 +17,14 @@ the 76 new shapes (662 runs) has 0 failing (it had 5), and in `npm run hostile` 
 (1 695 runs) 15 hard flags are gone (zero-area triangles 8 → 1 then 0 with the last fix,
 inward-facing triangles 7 → 0) with none new; the first set (1 350 runs) has none either.
 The reference hook keeps its volumes (`npm run acceptance`).
+
+An audit of typical parts afterwards (21 brackets, housings, nuts, shafts, pipes and gears rendered and
+read in the app, then every hostile run scored for thin sheets) found them sound and found one defect,
+the last of the fixes below. That fix changes 29 of the 2 265 hostile runs, all on shapes with such
+saddle vertices, and none of them gains a hard flag. The survey also turned up a rod resting tangent
+on a plate that three stress seeds still flagged (fixed too, above). `npm run stress` (780 runs), its
+30-seed run with Auto-limit on (1 170) and its extra set (1 502, 3 failing before) have 0 failing; the
+hostile survey has none of the hard flags and a median of 50 ms, 974 ms at the 95th percentile.
 
 ### Fixed
 
@@ -26,6 +36,15 @@ The reference hook keeps its volumes (`npm run acceptance`).
   0.02 mm into a plate gave the same warning from a different cause: where it meets the plate
   the rod's facet is 1.8 µm above it over a few tenths of a millimetre, a crevice thinner than the
   test distance. A triangle now counts only when the parity is wrong 2 µm and 0.2 µm in front of it.
+  A rod resting exactly tangent on a plate still had one to three of them in 3 of 20 stress seeds
+  (`SET=extra`, all convex edges, 0.8 to 1.2 mm), at the point where the rod's end rim touches the
+  plate's end edge: the two bevels all but coincide there and leave a skin 6 µm thick next to a gap of
+  2 µm, or one 8 to 22 µm thick over open air (the stress harness calls the kernel without the
+  analyzer's limits), a few triangles a third of a millimetre across, which the test took for
+  inward-facing at every ray direction. A triangle with another surface within 25 µm of it, in front
+  through the solid or behind, lines a skin or a crevice with no volume and no longer counts (the
+  cavity wall turned round in the test still does). The results are clean, and the two retries the
+  kernel made because of them are gone: 610 → 240 and 890 → 315 ms.
 - A result that crossed itself could only be offered narrower as a whole. A rod's end rim leaves
   the plate edge it is sunk into at 5.6°; two convex edges at that angle make strips that overlap
   for millimetres and the boolean leaves slivers that cross (37 pairs at 0.1 mm, 12 segments).
@@ -56,14 +75,28 @@ The reference hook keeps its volumes (`npm run acceptance`).
 - Where four outside and four inside edges meet (the inner vertices of a stella octangula), the
   inside fillets ended in slits and blades 0.08 mm thick standing against the rounded ridges (162
   triangles, 32 mm² behind less than 0.1 mm of solid, 274 within 0.6 mm): the outside cuts are
-  subtracted last and bit the fillets there. Fillets now stop 2.5 radii short of such a vertex at a
-  flat end and the notes say so; no triangle of the result has under 0.6 mm of solid behind it.
-  Shorter distances were measured (0.5 to 2: 41 to 190 triangles are left) and the vertex itself is not
-  rounded as the ball would: that needs the Minkowski sum and difference, which Manifold has and
-  which take 1 to 3 seconds and up to 73 000 triangles on this 24-triangle part.
+  subtracted last and bit the fillets there. Fillets now fade out 2 radii short of such a vertex and the notes
+  say so; no triangle of the result has under 0.6 mm of solid behind it. Shorter distances were measured
+  (0.5 to 2: 41 to 190 triangles are left) and the vertex itself is not rounded as the ball would: that
+  needs the Minkowski sum and difference, which Manifold has and which take 1 to 3 seconds and up to
+  73 000 triangles on this 24-triangle part.
+- Thorns and fins along the ridges of a field of pits or pyramids (40 mm of 5 mm cells, every edge,
+  0.8 mm and up), in a result the app called "Watertight, ready to print". Four outside and four
+  inside edges meet at each grid vertex, but the setback above was dropped altogether for an edge short
+  against its radius (from 0.74 mm on a 4.6 mm edge), so the cuts bit the fillets there again. The
+  setback is now capped at 0.4 of the edge instead, and the fillet fades out to nothing there rather
+  than ending in a flat face: with the cap alone the flat ends stood as blocks the size of the fillet
+  against the rounded rim, at a radius near a third of the cell. Surface with under a fifth of the width
+  of solid behind it (mm²), 0.8 mm: 143 → 47 on the pits, 1.08 mm: 311 → 78 (what is left is the wedge
+  under a rounded knife ridge, which the part has by construction); the pyramids 215 → 35 at 1.08 mm,
+  the lattice 152 → 6 at 0.9 mm, the stella 462 → 42 at 3.6 mm. The loose fragments the cuts left at
+  0.8 mm are gone too. 3 x 3 fields (a test each): 24 → 16, 46 → 27 and 85 → 45 at 0.8, 1.08 and 1.5 mm.
 
 ### Changed
 
+- `npm run hostile` also reports thin sheets (`thin×N mm²`): the area of result triangles with under
+  a fifth of the width of solid behind them, beyond what the source had. The other metrics passed
+  the thorns above (watertight, no crossings, volume right).
 - The kernel counts a mesh's crossings and inward-facing triangles once and hands the counts on
   to the attempt: a twisted bar of 376 edges is 4.2 s, it was 5.1.
 - The analyzer's `maxWidth` ignores coplanar edges (see above); the reference test and the cube's
@@ -78,10 +111,15 @@ The reference hook keeps its volumes (`npm run acceptance`).
   with every optional stage off it is still 3.9 s. A faster preview while a slider moves would have to
   differ from what is exported, which the worker protocol does not allow.
 - At a vertex where three or more outside and three or more inside edges meet the corner is not
-  rounded as the ball would be, and the inside fillets stop short of it, which looks like bars
+  rounded as the ball would be, and the inside fillets fade out short of it, which looks like bars
   lying in the valleys of a short edge (a stella octangula's). Rounding it exactly needs the Minkowski
   sum and difference of Manifold, which took 1 to 3 seconds on that 24-triangle part (up to 73 000
   triangles) and gave volumes that were not right.
+- Thin sheets remain where the bevel is wide against the part: `npm run hostile` flags 12 of its 2 265
+  runs (3 % of the surface or more with under a fifth of the width behind it), all on the stella
+  octangula at 3.6 mm, a roof at 7.2 mm on a 20 mm part and the twisted bars, whose staircase of 1 mm
+  steps leaves a wedge under every bevel at 0.7 mm and up. A pit field at 1.08 mm has 1.8 % of it, the
+  wedge under its rounded knife ridges.
 - A tapered twisted triangle with every inside and outside edge selected at 0.2 mm still has seven
   loose shells larger than a tenth of the cube of the width; they are kept and reported ("The result
   has 7 separate shells").
@@ -894,6 +932,7 @@ First working release.
 - Pointer picking on million-triangle meshes is linear and slow.
 - Concave edges are rejected by design.
 
+[0.10.1]: https://github.com/Quad-Plex/bevel-studio/releases/tag/v0.10.1
 [0.10.0]: https://github.com/Quad-Plex/bevel-studio/releases/tag/v0.10.0
 [0.9.2]: https://github.com/Quad-Plex/bevel-studio/releases/tag/v0.9.2
 [0.9.1]: https://github.com/Quad-Plex/bevel-studio/releases/tag/v0.9.1

@@ -567,6 +567,12 @@ let rodOnPlate: (sink: number) => MeshData;
 let slicedCylinder: () => MeshData;
 /** A 10 mm block with a 1.8 µm slit cut down into it from the top, along its whole length. */
 let slitBlock: () => MeshData;
+/**
+ * A square field of n x n cells of 5 mm: pits (inverted pyramids 3 mm deep whose rims meet on knife
+ * ridges, 6 mm block) or peaks (pyramids 3 mm high on a 2 mm plate). Where four cells meet, four
+ * outside and four inside edges alternate.
+ */
+let pitField: (n: number, kind: 'pits' | 'peaks') => MeshData;
 /** The 76 shapes of tools/shapes-extra.ts, built with the test's own Manifold instance. */
 let extra: (name: string) => MeshData;
 /** A 40 mm tube (outer radius 8, wall 1.4, 48 sides) with its ends cut by two parallel planes 30° off square. */
@@ -683,6 +689,23 @@ describe('bevel kernel', () => {
     slitBlock = () => {
       const { Manifold } = wasm;
       const part = Manifold.cube([10, 10, 10], false).subtract(Manifold.cube([0.0018, 12, 8], false).translate([5, -1, 4]));
+      const out = part.getMesh();
+      const positions = new Float32Array((out.vertProperties.length / out.numProp) * 3);
+      for (let i = 0; i < positions.length / 3; i++) for (let k = 0; k < 3; k++) positions[i * 3 + k] = out.vertProperties[i * out.numProp + k];
+      return { positions, indices: new Uint32Array(out.triVerts) };
+    };
+    pitField = (n, kind) => {
+      const { Manifold } = wasm;
+      let part = Manifold.cube([5 * n, 5 * n, kind === 'pits' ? 6 : 2], false);
+      for (let i = 0; i < n; i++) {
+        for (let j = 0; j < n; j++) {
+          const [x, y, k] = [i * 5, j * 5, 2.5 / 3];
+          part =
+            kind === 'pits'
+              ? part.subtract(Manifold.hull([[x + 2.5, y + 2.5, 3], [x - k, y - k, 7], [x + 5 + k, y - k, 7], [x + 5 + k, y + 5 + k, 7], [x - k, y + 5 + k, 7]]))
+              : part.add(Manifold.hull([[x, y, 2], [x + 5, y, 2], [x + 5, y + 5, 2], [x, y + 5, 2], [x + 2.5, y + 2.5, 5]]));
+        }
+      }
       const out = part.getMesh();
       const positions = new Float32Array((out.vertProperties.length / out.numProp) * 3);
       for (let i = 0; i < positions.length / 3; i++) for (let k = 0; k < 3; k++) positions[i * 3 + k] = out.vertProperties[i * out.numProp + k];
@@ -1606,6 +1629,29 @@ describe('bevel kernel', () => {
     expect(full).toBeGreaterThan(50);
   });
 
+  it.each([
+    // width, segments, profile, whether the analyzer's limits are given: three of the stress seeds (`SET=extra`,
+    // which does not give them) that failed
+    [1.2, 1, 0, true],
+    [0.8, 4, 0.25, true],
+    [1.2, 1, 0, false],
+  ])('does not count the sheet a tangent contact leaves as facing into the part (rod resting on a plate, all convex edges, %s mm, %s segments, profile %s, limits %s)', (width, segments, profile, limits) => {
+    // Where the rod's end rim touches the plate's end edge at a point, the bevels of the two all but coincide
+    // there: a skin 6 µm thick next to a gap of 2 µm, or one 8 to 22 µm thick over open air, one to three
+    // triangles a third of a millimetre across which the test took for inward-facing at every ray direction.
+    // They have no volume; a nozzle is 400 µm.
+    const part = analyzeParsedStl(parseStl(meshToStl(rodOnPlate(0)), 1e-4), 'rod');
+    const edges: number[] = [];
+    for (let e = 0; e < part.edges.count; e++) if (part.edges.dihedral[e] >= 20 && part.edges.flags[e] & EDGE_CONVEX) edges.push(e);
+    expect(edges.length).toBe(77);
+    const result = bevelMesh(part.mesh, Uint32Array.from(edges), { ...DEFAULT_BEVEL, width, segments, profile, clampOverlap: true }, limits ? part.edges.maxWidth : undefined, { narrowing: false });
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    expect(result.warnings.some((w) => w.code === 'bevel.insideFacing')).toBe(false);
+    expect(countInsideFacing(result.mesh, 6000)).toBe(0);
+    expect(countInsideFacingFast(result.mesh)).toBe(0);
+  });
+
   it('gives the whole rim of a sliced cylinder one width, not a notch where a triangulation diagonal passes (35° cut, 1.05 mm)', () => {
     // The analyzer's per-edge limit was half the distance to the nearest other edge's midpoint, and
     // the midpoint of a 3 mm diagonal across the cut face lay 0.12 mm from one rim edge: 0.059 mm
@@ -1629,7 +1675,7 @@ describe('bevel kernel', () => {
   it('leaves no sheet or slit where four outside and four inside edges meet (a stella octangula, every edge, 1.4 mm)', () => {
     // The inner vertices of the star have four ridges and four valleys. The outside cuts are
     // subtracted last, so near such a vertex they bit the inside fillets, which were left as slits and
-    // blades 0.08 mm thick (162 triangles, 32 mm²). The fillets now stop 2.5 radii short of it.
+    // blades 0.08 mm thick (162 triangles, 32 mm²). The fillets now fade out 2 radii short of it.
     const tip = (s: number) => [[10, 10, 10], [10, -10, -10], [-10, 10, -10], [-10, -10, 10]].map((v) => v.map((x) => x * s));
     const star = unionMeshes(hullOf(tip(1)), hullOf(tip(-1)));
     const table = buildTestEdgeTable(star);
@@ -1639,6 +1685,42 @@ describe('bevel kernel', () => {
     expect(result.manifold).toBe(true);
     expect(result.selfIntersections).toBe(0);
     expect(thinSheetArea(result.mesh, 0.3)).toBe(0);
+  });
+
+  it.each([
+    // width, the most area (mm²) with under a fifth of the width of solid behind it; the guard that dropped the setback
+    // for a short edge left 23.6, 46.3 and 85 of it (thorns and fins along the ridges, blocks standing in the pits)
+    [0.8, 19],
+    [1.08, 33],
+    [1.5, 60],
+  ])('fades the inside fillets out before every vertex of a field of pits, however wide the bevel (3 x 3 pits, %s mm)', (width, most) => {
+    // Two edges meeting at each grid vertex are 4.6 mm long and the setback is 2 radii: from a radius of
+    // 0.74 mm it was more than the 0.4 of the edge the setback was allowed, and was dropped altogether, so
+    // the outside cuts bit the fillets there as at the vertices of a stella octangula.
+    const part = analyzeParsedStl(parseStl(meshToStl(pitField(3, 'pits')), 1e-4), 'pits');
+    const edges: number[] = [];
+    for (let e = 0; e < part.edges.count; e++) if (part.edges.dihedral[e] >= 20 && part.edges.flags[e] & (EDGE_CONVEX | EDGE_CONCAVE)) edges.push(e);
+    expect(edges.length).toBe(68);
+    const result = bevelMesh(part.mesh, Uint32Array.from(edges), { ...DEFAULT_BEVEL, width, segments: 4, profile: 0.5, clampOverlap: true }, part.edges.maxWidth);
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    expect(result.warnings.find((w) => w.code === 'bevel.mixedCorner')?.message).toContain('At 4 of them the inside fillets fade out');
+    expect(thinSheetArea(result.mesh, 0.2 * width)).toBeLessThan(most);
+  });
+
+  it.each([
+    [0.8, 9],
+    [1.08, 15],
+  ])('and before every vertex of a field of peaks (3 x 3 pyramids, %s mm)', (width, most) => {
+    // the same four and four edges, the other way up: the fillets run along the foot of each pyramid
+    const part = analyzeParsedStl(parseStl(meshToStl(pitField(3, 'peaks')), 1e-4), 'peaks');
+    const edges: number[] = [];
+    for (let e = 0; e < part.edges.count; e++) if (part.edges.dihedral[e] >= 20 && part.edges.flags[e] & (EDGE_CONVEX | EDGE_CONCAVE)) edges.push(e);
+    const result = bevelMesh(part.mesh, Uint32Array.from(edges), { ...DEFAULT_BEVEL, width, segments: 4, profile: 0.5, clampOverlap: true }, part.edges.maxWidth);
+    expect(result.manifold).toBe(true);
+    expect(result.selfIntersections).toBe(0);
+    expect(result.warnings.find((w) => w.code === 'bevel.mixedCorner')?.message).toContain('At 4 of them the inside fillets fade out');
+    expect(thinSheetArea(result.mesh, 0.2 * width)).toBeLessThan(most);
   });
 
   it('leaves no triangle of no area where a whole line of corners has them (a hex nut, 107 of its edges, 0.28 mm)', () => {

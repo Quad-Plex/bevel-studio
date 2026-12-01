@@ -88,8 +88,12 @@ const NEAR_NODES = 3;
 const SHORT_EDGE = 0.02;
 /** How far, as a fraction of the radius, a sweep reaches into the blend it meets. */
 const RING_OVERLAP = 0.002;
-/** An inside fillet stops this many radii short of a vertex where three or more outside and inside edges meet. */
-const SADDLE_BACK = 2.5;
+/** An inside fillet is gone this many radii short of a vertex where three or more outside and inside edges meet. */
+const SADDLE_BACK = 2;
+/** The fillet's radius grows from nothing back to the full one over this many radii. */
+const SADDLE_FADE = 2;
+/** An edge short against its radius keeps most of its fillet: the setback is at most this fraction of its length. */
+const SADDLE_REACH = 0.4;
 /** A ring plane behind the node is followed up to this many radii past it. */
 const RING_BEHIND = 3;
 /** The sweep reaches this far (radii) past a ring plane behind the node, so the trim cuts a real face. */
@@ -208,7 +212,7 @@ export interface BevelPlan {
   micro: number;
   narrow: number;
   mixedNodes: number;
-  /** vertices where three or more outside and three or more inside edges meet: the inside fillets stop short of them */
+  /** vertices where three or more outside and three or more inside edges meet: the inside fillets fade out before them */
   saddleNodes: number;
   /** where those corners are and what meets there, for diagnostics (e.g. `(6.0, 6.0, 6.0) cc90* cx90* cx90`, * = beveled) */
   mixedCorners: string[];
@@ -1013,8 +1017,10 @@ function planOnce(
       // Where three or more outside and three or more inside edges meet (the inner vertices of a
       // stella octangula: four and four) nothing here can round the corner as the ball would. The
       // outside cuts are subtracted last, so near the vertex they bite the inside fillets, which
-      // were left as slits and blades 0.08 mm thick. The fillets stop `SADDLE_BACK` radii short of
-      // the vertex instead, at a flat end, and the rounded ridges run to it alone.
+      // were left as slits and blades 0.08 mm thick. The fillets fade out `SADDLE_BACK` radii short
+      // of the vertex instead, and the rounded ridges run to it alone. The setback is capped at a
+      // fraction of the edge: where it was dropped for a short edge the slits and blades came back
+      // as thorns along the ridges (a field of pits at a radius of 16 % of their pitch).
       const saddle = (() => {
         const active = list.filter((f) => f.job);
         const inside = active.filter((f) => f.concave).length;
@@ -1043,10 +1049,31 @@ function planOnce(
         // how far past the node the sweep has to run to reach a ring plane behind it
         let beyond = 0;
         const blend = blended ? blendByNode.get(node) : undefined;
-        if (!blend && saddle && concave && SADDLE_BACK * r < 0.4 * L) {
-          ringOffset[end] = SADDLE_BACK * r;
-          ringAt = add(point, mul(dirOut, SADDLE_BACK * r - RING_OVERLAP * r));
+        let faded = false;
+        if (!blend && saddle && concave) {
+          const back = Math.min(SADDLE_BACK * r, SADDLE_REACH * L);
+          ringOffset[end] = back;
           saddleNodes.add(node);
+          if (taperMode === 'none') {
+            // a flat end
+            ringAt = add(point, mul(dirOut, back - RING_OVERLAP * r));
+          } else {
+            // The fillet's radius fades to nothing at `back`, so no end face stands against the
+            // cut ridges (a flat end left blocks the size of the fillet, standing proud of the
+            // rounded rim at a radius that is large against the cell).
+            const start = add(point, mul(dirOut, back));
+            const fade = Math.min(SADDLE_FADE * r, 0.45 * (L - back));
+            if (end === 0) {
+              sweep.a = start;
+              sweep.taperA = fade;
+            } else {
+              sweep.b = start;
+              sweep.taperB = fade;
+            }
+            endTapers[index * 2 + end] = 1;
+            endWidths[index * 2 + end] = 0;
+            faded = true;
+          }
         }
         if (blend?.frame) {
           const offset = ringAlong(blend.frame, point, dirOut);
@@ -1080,7 +1107,9 @@ function planOnce(
             }
           }
         }
-        if (ringAt) {
+        if (faded) {
+          // nothing to trim or extend: the sweep ends before the vertex
+        } else if (ringAt) {
           // Where the clamp's ramp has changed the radius by the ring plane, the
           // sweep starts there at the blend's own radius; cutting a sweep that
           // began at the node would meet the blend in a flat step across the
@@ -1109,7 +1138,7 @@ function planOnce(
           else sweep.extendB = extend;
           (end === 0 ? sweep.clipsA : sweep.clipsB).push(...clips);
         }
-        endWidths[index * 2 + end] = r;
+        if (!faded) endWidths[index * 2 + end] = r;
       }
     }
 
