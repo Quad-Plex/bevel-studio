@@ -9,7 +9,7 @@ through React.
 
 | File | Role |
 |---|---|
-| `scene.ts` | `SceneController`: renderer, Z-up camera, orbit controls, studio rig, shadows, render-on-demand, framing |
+| `scene.ts` | `SceneController`: renderer, Z-up camera, orbit controls, studio rig and contact gradient, render-on-demand, framing |
 | `meshView.ts` | `MeshView`: zero-copy `BufferGeometry`, 30° creased normals, bevel-band tint, wireframe overlay |
 | `edgeView.ts` | `EdgeView`: thin all-edge layer + capped fat selected-edge layer |
 | `import.ts` | `useStlImport`: file picker, drop handling, hands the bytes to the geometry worker, loading yield, errors |
@@ -33,7 +33,7 @@ is recentred, rotated or rescaled, so world space and model space are the same.
 `Viewport` creates one `SceneController` when it mounts and disposes it on
 unmount (React StrictMode creates → disposes → creates again in development).
 The controller owns the only WebGL context, the renderer canvas, the model, the
-edge overlay, the light rig and the shadow plane. Do not dispose it from another
+edge overlay, the light rig and the contact gradient. Do not dispose it from another
 module and do not create a second renderer.
 
 ```ts
@@ -58,7 +58,7 @@ class SceneController {
   readonly edgeView: EdgeView;
   readonly domElement: HTMLCanvasElement;
 
-  setMesh(mesh: MeshData | null, bounds?: Bounds, flat?: boolean, bevelFaces?: Uint8Array | null): void;
+  setMesh(mesh: MeshData | null, bounds?: Bounds, flat?: boolean, bevelFaces?: Uint8Array | null, shading?: CreasedShading | null): void;
   setWireframe(on: boolean): void;
   setEdges(table: EdgeTable | null, selection: Uint8Array | null): void;
   setSelection(selection: Uint8Array | null): void;
@@ -122,7 +122,7 @@ mesh and the setting survives a preview update.
 
 ## Import
 
-Drag and drop anywhere on the viewport, the empty-state button, or the hidden
+Drag and drop anywhere in the window, the empty-state button, or the hidden
 file input. `.stl` only (binary or ASCII). The flow sets `phase: 'importing'`,
 yields two animation frames so the loading card paints, reads the file and sends
 it to the geometry worker (`EngineClient.importStl`), which parses, repairs and
@@ -134,9 +134,9 @@ the store error and show a dismissible toast; the open document stays as it was.
 
 The canvas is transparent; the graphite gradient and vignette are CSS behind it
 (`src/app/app.css`, colours from `tokens.css`). Lighting is a `RoomEnvironment`
-PMREM plus a warm key with a 2048 PCF-soft shadow, a cool rim and a low
-hemisphere light. A `ShadowMaterial` plane and a soft contact gradient sit just
-under the model's minimum Z. The shadow map only updates when the mesh changes.
+PMREM plus a warm key, a cool rim and a low hemisphere light. A soft contact
+gradient sits just under the model's minimum Z; the scene does not render
+dynamic shadow maps.
 
 ## Known limits
 
@@ -150,6 +150,8 @@ under the model's minimum Z. The shadow map only updates when the mesh changes.
   the rest. It is
   one-time but memory-hungry on a 1 M-triangle mesh (it de-indexes the geometry
   and builds a hash of 3 M vertices). The result is cached until the displayed
-  mesh changes.
+  mesh changes. Above `DENSE_TRIANGLES` (300 000 triangles) the viewport skips
+  creased normals entirely and shades flat in the shader, since the facets are
+  smaller than a pixel there.
 - Fat lines above 30 000 selected edges are replaced by thin amber lines.
 - The base edge layer is one draw call for every edge; it is static per table.

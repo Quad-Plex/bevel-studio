@@ -26,8 +26,7 @@
  *   JSON=file                                      machine-readable results
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
 import Module from 'manifold-3d';
 import { parseStl } from '../src/engine/io/stl';
 import { analyzeMesh, analyzeParsedStl } from '../src/engine/analyze';
@@ -36,8 +35,6 @@ import { countInsideFacing } from '../src/engine/bevel/insideFacing';
 import { buildBvh, raycast } from '../src/engine/bevel/bvh';
 import { DEFAULT_BEVEL, EDGE_CONCAVE, EDGE_CONVEX, type MeshData } from '../src/engine/types';
 import { extraShapes } from './shapes-extra';
-
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 const wasm = await Module();
 wasm.setup();
@@ -401,12 +398,6 @@ interface Damaged {
   bytes?: (soup: Soup) => ArrayBuffer;
 }
 
-function base(name: string): Shape {
-  const s = SHAPES.find((x) => x.name === name);
-  if (s) return s;
-  return { name, scale: 8, soup: m(() => cube(20, 20, 20)) };
-}
-
 const damaged: Damaged[] = [];
 function damage(label: string, from: Shape, f: (s: Soup) => Soup, bytes?: (s: Soup) => ArrayBuffer) {
   damaged.push({ name: `${from.name}~${label}`, scale: from.scale, soup: () => f(from.soup()), intact: from.soup, bytes });
@@ -577,16 +568,6 @@ function nearest(g: Grid, p: V3, limit: number): number {
   return best;
 }
 
-function volume(mesh: MeshData): number {
-  const { positions: p, indices: idx } = mesh;
-  let v = 0;
-  for (let i = 0; i < idx.length; i += 3) {
-    const a = idx[i] * 3, b = idx[i + 1] * 3, c = idx[i + 2] * 3;
-    v += (p[a] * (p[b + 1] * p[c + 2] - p[b + 2] * p[c + 1]) - p[a + 1] * (p[b] * p[c + 2] - p[b + 2] * p[c]) + p[a + 2] * (p[b] * p[c + 1] - p[b + 1] * p[c])) / 6;
-  }
-  return v;
-}
-
 function triQuality(mesh: MeshData): { slivers: number; degenerate: number } {
   let slivers = 0;
   let degenerate = 0;
@@ -734,9 +715,10 @@ function ingest(name: string, soup: Soup, bytes?: ArrayBuffer): Analyzed | null 
     if (a.meta.watertight && a.meta.shells > 1) {
       const merged = mergeShells(a.mesh);
       if (merged) {
+        const before = a.meta.shells;
         const again = analyzeMesh(merged.mesh, name);
         a = { ...again, repairs: [...a.repairs, ...again.repairs], warnings: again.warnings };
-        mergedShells.push(`${name}: merged ${merged.merged + 1} shells`);
+        mergedShells.push(`${name}: merged ${before} shells into ${again.meta.shells}`);
       }
     }
     return a;

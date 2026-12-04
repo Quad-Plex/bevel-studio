@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
-import type { BevelKernelResult } from './bevel/kernel';
 import type { WorkerRequest, WorkerResponse } from './protocol';
 import { combineMeshes, invertMesh, makeCube } from './repair/testMeshes';
 import { meshToStl } from './bevel/kernel';
@@ -29,6 +28,8 @@ vi.mock('./bevel/kernel', async (importOriginal) => {
       if (width === 6) return { ...result, crossingsChecked: false, selfIntersections: 0 };
       if (width === 9) return { ...result, manifold: false, meta: { ...result.meta, watertight: false } };
       if (width === 8) return { ...result, selfIntersections: 3 };
+      // a closed result the kernel accepted with one zero-area triangle left in it
+      if (width === 5) return { ...result, manifold: true, meta: { ...result.meta, watertight: true, degenerateTriangles: 1 } };
       return result;
     }),
     releaseMesh: vi.fn((mesh: Parameters<typeof actual.releaseMesh>[0]) => {
@@ -121,6 +122,11 @@ describe('geometry worker', () => {
   it('refuses to write a result whose triangles cross', async () => {
     const reply = await answer(send(job('export', 8)));
     expect(reply).toMatchObject({ type: 'error', message: expect.stringMatching(/crosses itself \(3 triangle pairs\)/) });
+  });
+
+  it('refuses to write a manifold result that contains a zero-area triangle', async () => {
+    const reply = await answer(send(job('export', 5)));
+    expect(reply).toMatchObject({ type: 'error', message: expect.stringMatching(/zero-area triangle/) });
   });
 
   it('counts the crossings of a result too large to have been checked, before it writes anything', async () => {

@@ -74,4 +74,4 @@ jobs:
       - name: Lints
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
       - name: Tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked

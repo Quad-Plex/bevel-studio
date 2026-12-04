@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState, type RefObject } from 'react';
+import { MAX_FILE_BYTES } from '../engine/io/stl';
 import { useApp } from '../state/store';
 import { getEngine } from '../state/engine';
 
@@ -40,7 +41,12 @@ export function useStlImport(): StlImport {
   const loadFiles = useCallback(async (files: FileList | File[] | null | undefined) => {
     const candidates = files ? Array.from(files) : [];
     if (candidates.length === 0) return;
-    if (busyRef.current) return;
+    if (busyRef.current) {
+      // A drop can arrive while the previous file is still being read; say so
+      // instead of silently ignoring it (the toast is dismissible).
+      setError('Still reading the previous file. Drop this one again when it has finished.');
+      return;
+    }
 
     const file = candidates.find((candidate) => isStl(candidate.name));
     if (!file) {
@@ -49,6 +55,16 @@ export function useStlImport(): StlImport {
       );
       return;
     }
+
+    // The parser refuses this too, but only after the whole file has been read
+    // into memory; say it before allocating anything.
+    if (file.size > MAX_FILE_BYTES) {
+      const mb = Math.round(file.size / 1e6);
+      setError(`${file.name} is ${mb} MB. The limit is 2 GB (2048 MB).`);
+      return;
+    }
+
+    if (!confirmReplace(file.name)) return;
 
     busyRef.current = true;
     setBusy(true);
@@ -60,9 +76,15 @@ export function useStlImport(): StlImport {
 
       const buffer = await file.arrayBuffer();
       const { result, mesh } = await getEngine().importStl(buffer, file.name);
-      useApp
-        .getState()
-        .setImported(file.name, mesh, result.edges, result.meta, result.warnings, result.repairs);
+      const state = useApp.getState();
+      state.setImported(file.name, mesh, result.edges, result.meta, result.warnings, result.repairs);
+
+      const ignored = candidates.length - 1;
+      if (ignored > 0) {
+        state.setNotice(
+          `Loaded ${file.name}. Ignored ${ignored} other ${ignored === 1 ? 'file' : 'files'}.`,
+        );
+      }
     } catch (reason) {
       useApp.getState().fail(`Could not read ${file.name}. ${describe(reason)}`);
     } finally {
@@ -73,6 +95,17 @@ export function useStlImport(): StlImport {
 
   const loadSample = useCallback(async () => {
     if (busyRef.current) return;
+
+    const state = useApp.getState();
+    // The sample replaces the open document just like a picked file does.
+    if (
+      state.dirty &&
+      !window.confirm(
+        `${state.fileName ?? 'The open document'} has unsaved changes. Load the sample hook and discard them?`,
+      )
+    ) {
+      return;
+    }
 
     busyRef.current = true;
     setBusy(true);
@@ -114,6 +147,20 @@ export function useStlImport(): StlImport {
 
 function isStl(name: string): boolean {
   return name.toLowerCase().endsWith('.stl');
+}
+
+/**
+ * Replacing an edited document loses the edits. The picker has already closed
+ * when this runs, so a declined confirm simply leaves the current document.
+ */
+function confirmReplace(nextName: string): boolean {
+  const { dirty, fileName } = useApp.getState();
+  if (!dirty) return true;
+  // File.name has no directory, so two different files can share a name; always
+  // ask while there are edits.
+  return window.confirm(
+    `${fileName ?? 'The open document'} has unsaved changes. Open ${nextName} and discard them?`,
+  );
 }
 
 function describe(reason: unknown): string {

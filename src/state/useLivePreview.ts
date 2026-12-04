@@ -22,9 +22,22 @@ export function useLivePreview(): void {
   const clampOverlap = useApp((state) => state.params.clampOverlap);
   // bumped when the geometry worker was replaced, which loses the preview it was making
   const previewNonce = useApp((state) => state.previewNonce);
+  const documentLost = useApp((state) => state.documentLost);
 
   useEffect(() => {
-    if (!edges || !selected) return;
+    // A lost document cannot be beveled again: clear the stale result rather
+    // than start jobs the worker will refuse.
+    if (documentLost) {
+      const state = useApp.getState();
+      state.setPreview(null);
+      state.setBeveling(false);
+      return;
+    }
+    if (!edges || !selected) {
+      // Reset or a document change: whatever was scheduled is gone with it.
+      useApp.getState().setBeveling(false);
+      return;
+    }
 
     const state = useApp.getState();
     const params = state.params;
@@ -38,9 +51,13 @@ export function useLivePreview(): void {
       return;
     }
 
+    // The Checks line must say "Updating" for the whole debounce, not only once
+    // the worker starts. Every change re-arms this effect, and the result, an
+    // error or the cleanup paths above clear it again.
+    state.setBeveling(true);
+
     let cancelled = false;
     const handle = window.setTimeout(() => {
-      state.setBeveling(true);
       state.setError(null);
       getEngine()
         .preview(Uint32Array.from(ids), params)
@@ -70,5 +87,5 @@ export function useLivePreview(): void {
       cancelled = true;
       window.clearTimeout(handle);
     };
-  }, [edges, selected, width, segments, profile, clampOverlap, previewNonce]);
+  }, [documentLost, edges, selected, width, segments, profile, clampOverlap, previewNonce]);
 }

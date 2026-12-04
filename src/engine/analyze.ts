@@ -73,7 +73,7 @@ function buildWarnings(meta: MeshMeta, stats: RepairStats): MeshWarning[] {
     warnings.push({
       code: 'watertight',
       severity: 'error',
-      message: `Mesh is not watertight: ${reasons.join(', ')}. Beveling is disabled until this is resolved.`,
+      message: `Mesh is not watertight: ${reasons.join(', ')}. The bevel cannot be exported until this is resolved.`,
     });
   }
 

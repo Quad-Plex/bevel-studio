@@ -206,6 +206,18 @@ describe('triangles wound the wrong way', () => {
   });
 });
 
+/** The next float32 value from `value` in the algebraic `direction`, one ULP away. */
+function adjacentFloat32(value: number, direction: 1 | -1): number {
+  const f = Math.fround(value);
+  const view = new DataView(new ArrayBuffer(4));
+  view.setFloat32(0, f, true);
+  let bits = view.getUint32(0, true);
+  if ((f > 0) === (direction > 0)) bits += 1;
+  else bits -= 1;
+  view.setUint32(0, bits, true);
+  return view.getFloat32(0, true);
+}
+
 describe('damaged files', () => {
   /** every corner of every triangle moved by up to `amplitude` on each axis, like coordinates rounded in different ways */
   function shaken(mesh: MeshData, amplitude: number): MeshData {
@@ -235,6 +247,59 @@ describe('damaged files', () => {
     const repaired = analyzeMesh(duplicateVertices(makeCube(20)), 'soup');
     expect(repaired.repairs.find((record) => record.code === 'weld')?.detail).not.toContain('apart');
     expect(repaired.meta.volume).toBeCloseTo(8000, 6);
+  });
+
+  it('welds corners one float32 step apart on a cube 100 m from the origin', () => {
+    // The fixed retry cap was 3e-4 of the diagonal (0.0104 mm here), but opposite
+    // one-ULP perturbations at 1e5 mm are 0.0156 mm apart, so none of the retries
+    // could close the seams: the cube came back open with split vertices and holes.
+    const cube = makeCube(20, [1e5, 1e5, 1e5]);
+    const soup = duplicateVertices(cube);
+    const copies = new Map<number, number>();
+    for (let t = 0; t < cube.indices.length / 3; t++) {
+      for (let k = 0; k < 3; k++) {
+        const source = cube.indices[t * 3 + k];
+        const copy = copies.get(source) ?? 0;
+        copies.set(source, copy + 1);
+        const direction = copy % 2 === 0 ? 1 : -1;
+        for (let axis = 0; axis < 3; axis++) {
+          soup.positions[(t * 3 + k) * 3 + axis] = adjacentFloat32(cube.positions[source * 3 + axis], direction);
+        }
+      }
+    }
+
+    const repaired = analyzeMesh(soup, 'far-cube');
+    expect(repaired.meta.watertight).toBe(true);
+    expect(repaired.meta.triangles).toBe(12);
+    expect(repaired.meta.vertices).toBe(8);
+    expect(repaired.meta.volume).toBeCloseTo(8000, 3);
+    expect(repaired.repairs.find((record) => record.code === 'weld')?.detail).toContain('apart');
+    expect(repaired.repairs.some((record) => record.code === 'shell')).toBe(false);
+  });
+
+  it('welds corners one float32 step apart on a small cube far from the origin', () => {
+    // The float32 step (0.000244 mm) is above the 1e-4 base weld but below the
+    // 1e-3 first retry, so the old gate skipped it and the cube stayed open.
+    const cube = makeCube(1, [1000, 1000, 1000]);
+    const soup = duplicateVertices(cube);
+    const copies = new Map<number, number>();
+    for (let t = 0; t < cube.indices.length / 3; t++) {
+      for (let k = 0; k < 3; k++) {
+        const source = cube.indices[t * 3 + k];
+        const copy = copies.get(source) ?? 0;
+        copies.set(source, copy + 1);
+        const direction = copy % 2 === 0 ? 1 : -1;
+        for (let axis = 0; axis < 3; axis++) {
+          soup.positions[(t * 3 + k) * 3 + axis] = adjacentFloat32(cube.positions[source * 3 + axis], direction);
+        }
+      }
+    }
+
+    const repaired = analyzeMesh(soup, 'small-far-cube');
+    expect(repaired.meta.watertight).toBe(true);
+    expect(repaired.meta.triangles).toBe(12);
+    expect(repaired.meta.vertices).toBe(8);
+    expect(repaired.meta.volume).toBeCloseTo(1, 6);
   });
 
   it('joins a face cut finer than its neighbour (a T-junction) by splitting the neighbour', () => {

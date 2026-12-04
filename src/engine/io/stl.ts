@@ -10,7 +10,7 @@ export interface ParsedStl {
 
 const DEFAULT_TOLERANCE = 1e-4;
 /** Refuse absurd inputs before allocating: 2 GB / 50 M triangles / ±1e9 mm. */
-const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
+export const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_TRIANGLES = 50_000_000;
 const MAX_COORDINATE = 1e9;
 
@@ -38,7 +38,25 @@ export function parseStl(buffer: ArrayBuffer, tolerance = DEFAULT_TOLERANCE): Pa
   }
 
   const isBinary = looksBinary(bytes);
-  const raw = isBinary ? readBinary(new DataView(buffer)) : readAscii(new TextDecoder().decode(bytes));
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let raw;
+  if (isBinary) {
+    raw = readBinary(view);
+  } else {
+    try {
+      raw = readAscii(new TextDecoder().decode(bytes));
+    } catch (reason) {
+      // A truncated binary whose header happens to contain an ASCII keyword takes
+      // the text path; report what actually went wrong instead of "no triangles".
+      const count = bytes.length >= 84 ? view.getUint32(80, true) : 0;
+      if (count > 0 && count <= MAX_TRIANGLES && 84 + count * 50 > bytes.length) {
+        throw new Error(
+          `Binary STL is truncated: ${count} triangles need ${84 + count * 50} bytes but the file has ${bytes.length}`,
+        );
+      }
+      throw reason;
+    }
+  }
 
   if (raw.positions.length === 0) throw new Error('STL contains no triangles');
   if (raw.indices.length % 3 !== 0) {
@@ -56,25 +74,59 @@ export function parseStl(buffer: ArrayBuffer, tolerance = DEFAULT_TOLERANCE): Pa
 }
 
 /**
- * Binary or ASCII. The size a binary header promises is authoritative; failing
- * that, an ASCII file shows its keywords up front (also behind a byte-order mark or
- * blank lines), and a binary one does not. A binary header that starts with "solid"
- * (several exporters write one) used to send a file with a few bytes too many or too
- * few down the ASCII path, which then reported that it contained no triangles.
+ * Binary or ASCII. The size a binary header promises is authoritative when it
+ * fits: a header that claims `n` facets and has the bytes for them (trailing bytes
+ * and all) is binary, whatever its description says. Text bytes at offset 80 are
+ * at least 0x09 each, so a text file cannot form a count that fits inside the
+ * 2 GB limit; there is no ambiguity to resolve. Only when the declared size does
+ * not fit (an ASCII file, or a truncated binary one) are the text's keywords
+ * searched for. That search covers the whole file, so a long comment or blank
+ * preamble cannot hide the first facet behind the old 2 KB window. A binary header
+ * that starts with "solid" (several exporters write one) used to send a file with
+ * a few bytes too many or too few down the ASCII path, which then reported that it
+ * contained no triangles.
  */
 function looksBinary(bytes: Uint8Array): boolean {
   if (bytes.length < 84) return false;
   const count = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(80, true);
-  if (84 + count * 50 === bytes.length) return true;
-  const head = new TextDecoder().decode(bytes.subarray(0, 2048)).toLowerCase();
-  return !/\b(?:facet|vertex|endsolid)\b/.test(head);
+  // A fitting count decides binary, whatever the header text says. Text bytes at
+  // offset 80 are at least 0x09 each, so a text file cannot form a count that
+  // fits inside the 2 GB limit; there is no ambiguity left to guard against.
+  if (count > 0 && 84 + count * 50 <= bytes.length) return true;
+  return !hasAsciiKeyword(bytes);
+}
+
+/** Whether the bytes contain `facet`, `vertex` or `endsolid` as a word, in any case. */
+function hasAsciiKeyword(bytes: Uint8Array): boolean {
+  const words = ['facet', 'vertex', 'endsolid'];
+  const first = words.map((word) => word.charCodeAt(0));
+  const isWord = (byte: number): boolean =>
+    (byte >= 0x30 && byte <= 0x39) || // 0-9
+    (byte >= 0x41 && byte <= 0x5a) || // A-Z
+    (byte >= 0x61 && byte <= 0x7a) || // a-z
+    byte === 0x5f; // _
+  for (let i = 0; i < bytes.length; i++) {
+    const c = bytes[i] | 0x20;
+    for (let w = 0; w < words.length; w++) {
+      if (c !== first[w]) continue;
+      const word = words[w];
+      const end = i + word.length;
+      if (end > bytes.length) continue;
+      if (i > 0 && isWord(bytes[i - 1])) continue;
+      if (end < bytes.length && isWord(bytes[end])) continue;
+      let k = 1;
+      while (k < word.length && (bytes[i + k] | 0x20) === word.charCodeAt(k)) k++;
+      if (k === word.length) return true;
+    }
+  }
+  return false;
 }
 
 function readBinary(view: DataView): { positions: Float32Array; indices: Uint32Array } {
   if (view.byteLength < 84) throw new Error('Binary STL is truncated: header is shorter than 84 bytes');
   const count = view.getUint32(80, true);
   if (count > MAX_TRIANGLES) {
-    throw new Error(`STL claims ${count.toLocaleString()} triangles; the limit is 50 million.`);
+    throw new Error(`STL claims ${count} triangles; the limit is 50 million.`);
   }
   const needed = 84 + count * 50;
   if (needed > view.byteLength) {

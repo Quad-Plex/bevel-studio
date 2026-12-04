@@ -429,6 +429,14 @@
   border-color: color-mix(in srgb, var(--accent) 40%, var(--glass-border));
 }
 
+/* A success notice and an error toast can be up at once; keep them apart.
+   Notices sit under the toolbar, errors stay above the hint bar. */
+.vp-toast.vp-toast--notice {
+  top: 112px;
+  bottom: auto;
+  z-index: 5;
+}
+
 .vp-toast-icon {
   flex: none;
   display: grid;

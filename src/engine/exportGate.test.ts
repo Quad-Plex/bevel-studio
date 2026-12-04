@@ -18,6 +18,14 @@ describe('export gate', () => {
     expect(exportBlocker(true, 1)).toMatch(/\(1 triangle pair\)/);
     expect(exportBlocker(true, 12)).toMatch(/\(12 triangle pairs\)/);
   });
+
+  it('refuses a result with a zero-area triangle, and says how many', () => {
+    expect(exportBlocker(true, 0, 1)).toMatch(/1 zero-area triangle,/);
+    expect(exportBlocker(true, 0, 4)).toMatch(/4 zero-area triangles,/);
+    expect(exportBlocker(true, 0, 0)).toBeNull();
+    // watertightness still comes first: an open result is refused for that reason
+    expect(exportBlocker(false, 0, 1)).toMatch(/not watertight/);
+  });
 });
 
 describe('last result', () => {

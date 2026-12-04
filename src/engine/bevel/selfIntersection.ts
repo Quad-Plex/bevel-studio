@@ -65,7 +65,32 @@ export function countSelfIntersections(
   const decide = (i: number, j: number): void => {
     const lo = i < j ? i : j;
     const hi = i < j ? j : i;
-    if (sharesVertex(idx, lo, hi)) return;
+    let shared = 0;
+    let sharedLo = -1;
+    let sharedHi = -1;
+    for (let a = 0; a < 3; a++) {
+      for (let b = 0; b < 3; b++) {
+        if (idx[lo * 3 + a] !== idx[hi * 3 + b]) continue;
+        if (shared === 0) {
+          sharedLo = a;
+          sharedHi = b;
+        }
+        shared++;
+        // Across an edge two ids are shared: these are the legitimate neighbours
+        // a closed surface is made of, so they stay exempt however they fold.
+        if (shared === 2) return;
+      }
+    }
+    if (shared === 1) {
+      // One shared corner makes them vertex neighbours, not edge neighbours. They
+      // meet at that corner by construction, so only a crossing away from it is a
+      // defect; see crossesAwayFromSharedCorner.
+      if (crossesAwayFromSharedCorner(c, lo, hi, sharedLo, sharedHi) && !smallerTriangleIsASpeck(c, lo, hi)) {
+        hits++;
+        onHit?.(lo, hi);
+      }
+      return;
+    }
     if (clearOfPlane(c, lo, hi) || clearOfPlane(c, hi, lo)) return;
     if (coplanarApart(c, lo, hi)) return;
     if (smallerTriangleIsASpeck(c, lo, hi)) return;
@@ -386,11 +411,73 @@ function coplanarApart(c: Float64Array, i: number, j: number): boolean {
   return false;
 }
 
-function sharesVertex(idx: Uint32Array, i: number, j: number): boolean {
-  for (let a = 0; a < 3; a++) {
-    for (let b = 0; b < 3; b++) if (idx[i * 3 + a] === idx[j * 3 + b]) return true;
-  }
-  return false;
+const crossingI = new Float64Array(3);
+const crossingJ = new Float64Array(3);
+
+/**
+ * Where the edge of triangle `t` opposite its shared corner crosses the plane of
+ * triangle `plane`, written to `out`, when its two corners lie strictly on
+ * opposite sides of that plane (the rule `trianglesIntersect` uses for a real
+ * crossing). False when they do not, or when the plane is degenerate.
+ */
+function freeEdgeCrossing(
+  c: Float64Array,
+  plane: number,
+  t: number,
+  shared: number,
+  normal: Float64Array,
+  length: number,
+  out: Float64Array,
+): boolean {
+  const o = plane * 9;
+  const first = t * 9 + (shared === 0 ? 1 : 0) * 3;
+  const second = t * 9 + (shared === 2 ? 1 : 2) * 3;
+  const d1 = ((c[first] - c[o]) * normal[0] + (c[first + 1] - c[o + 1]) * normal[1] + (c[first + 2] - c[o + 2]) * normal[2]) / length;
+  const d2 = ((c[second] - c[o]) * normal[0] + (c[second + 1] - c[o + 1]) * normal[1] + (c[second + 2] - c[o + 2]) * normal[2]) / length;
+  if (!((d1 > CONTACT_EPS && d2 < -CONTACT_EPS) || (d1 < -CONTACT_EPS && d2 > CONTACT_EPS))) return false;
+  const s = d1 / (d1 - d2);
+  out[0] = c[first] + s * (c[second] - c[first]);
+  out[1] = c[first + 1] + s * (c[second + 1] - c[first + 1]);
+  out[2] = c[first + 2] + s * (c[second + 2] - c[first + 2]);
+  return true;
+}
+
+/** A crossing must reach this far (mm) from the shared corner; closer is the corner contact itself. */
+const SHARED_CORNER_REACH = 1e-6;
+
+/**
+ * Whether a pair of triangles sharing exactly one corner crosses away from it.
+ * The shared corner lies on both planes, so every projection of the pair meets
+ * there and the generic triangle test cannot tell that contact from a fold.
+ *
+ * A real crossing needs the free corners of each triangle strictly on opposite
+ * sides of the other's plane (the same rule `trianglesIntersect` applies). The
+ * two planes then meet along a line through the shared corner, and each triangle
+ * meets that line in a segment from the corner to the point where its free edge
+ * crosses the other plane. The triangles overlap exactly where those two
+ * segments overlap: they cross when the segments leave the corner in the same
+ * direction, and only touch at the corner when they leave in opposite ones.
+ * Coplanar pairs and corner contacts therefore stay unflagged, as before.
+ */
+function crossesAwayFromSharedCorner(c: Float64Array, i: number, j: number, si: number, sj: number): boolean {
+  // P_j: where j's free edge crosses i's plane.
+  const li = normalOf(c, i, planeA);
+  if (li < 1e-14 || !freeEdgeCrossing(c, i, j, sj, planeA, li, crossingJ)) return false;
+  // P_i: where i's free edge crosses j's plane.
+  const lj = normalOf(c, j, planeB);
+  if (lj < 1e-14 || !freeEdgeCrossing(c, j, i, si, planeB, lj, crossingI)) return false;
+
+  const o = i * 9 + si * 3;
+  const ax = crossingI[0] - c[o];
+  const ay = crossingI[1] - c[o + 1];
+  const az = crossingI[2] - c[o + 2];
+  const bx = crossingJ[0] - c[o];
+  const by = crossingJ[1] - c[o + 1];
+  const bz = crossingJ[2] - c[o + 2];
+  if (Math.hypot(ax, ay, az) < SHARED_CORNER_REACH || Math.hypot(bx, by, bz) < SHARED_CORNER_REACH) return false;
+  // P_i and P_j both lie on the planes' intersection line, so the dot product is
+  // positive when they leave the corner the same way and negative when opposite.
+  return ax * bx + ay * by + az * bz > 0;
 }
 
 function trianglesIntersect(c: Float64Array, i: number, j: number): boolean {

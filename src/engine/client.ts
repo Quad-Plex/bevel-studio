@@ -27,7 +27,11 @@ export interface PreviewMesh {
   bevelFaces: Uint8Array;
 }
 
+/** Which job a progress stage belongs to; progress messages carry only the request id. */
+export type ProgressKind = 'import' | 'preview' | 'export';
+
 interface Pending {
+  kind: ProgressKind;
   resolve: (value: WorkerResponse) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -49,7 +53,7 @@ export interface EngineClientOptions {
    * entry point (keeps typecheck/build independent of the engine workstreams).
    */
   createWorker: () => Worker;
-  onProgress?: (stage: string, value: number) => void;
+  onProgress?: (stage: string, value: number, kind: ProgressKind) => void;
   /**
    * Called once a worker that hung or crashed has been replaced and the open file
    * loaded into the new one (`recovered`), or when that did not work (`lost`: the
@@ -85,7 +89,7 @@ export class EngineClient {
   private worker: Worker | null = null;
   private readonly pending = new Map<number, Pending>();
   private readonly createWorker: () => Worker;
-  private readonly onProgress?: (stage: string, value: number) => void;
+  private readonly onProgress?: (stage: string, value: number, kind: ProgressKind) => void;
   private readonly onRestart?: (outcome: RestartOutcome) => void;
   private readonly timeoutMs: number;
   private seq = 1;
@@ -114,7 +118,7 @@ export class EngineClient {
     const keep = buffer.slice(0);
     const id = this.seq++;
     this.post({ id, type: 'import', buffer, name }, [buffer]);
-    const message = (await this.wait(id)) as Extract<WorkerResponse, { type: 'imported' }>;
+    const message = (await this.wait(id, 'import')) as Extract<WorkerResponse, { type: 'imported' }>;
 
     this.epoch = message.epoch;
     this.source = { buffer: keep, name };
@@ -147,7 +151,7 @@ export class EngineClient {
       { id, type: 'export', edges: copy, params, format: 'stl', epoch: this.epoch },
       [copy.buffer],
     );
-    const message = (await this.wait(id)) as Extract<WorkerResponse, { type: 'exported' }>;
+    const message = (await this.wait(id, 'export')) as Extract<WorkerResponse, { type: 'exported' }>;
     return { bytes: message.bytes, name: message.name };
   }
 
@@ -207,7 +211,7 @@ export class EngineClient {
       const id = this.seq++;
       const copy = source.buffer.slice(0);
       this.post({ id, type: 'import', buffer: copy, name: source.name }, [copy]);
-      const message = (await this.wait(id)) as Extract<WorkerResponse, { type: 'imported' }>;
+      const message = (await this.wait(id, 'import')) as Extract<WorkerResponse, { type: 'imported' }>;
       this.epoch = message.epoch;
       this.recoveryActive = false;
       this.recovering = null;
@@ -247,7 +251,7 @@ export class EngineClient {
       if (this.disposed) throw new SupersededError();
       const epoch = this.epoch;
       this.post({ id, type: 'preview', edges: job.edges, params: job.params, epoch }, [job.edges.buffer]);
-      const message = (await this.wait(id)) as Extract<WorkerResponse, { type: 'previewed' }>;
+      const message = (await this.wait(id, 'preview')) as Extract<WorkerResponse, { type: 'previewed' }>;
       if (epoch !== this.epoch) throw new SupersededError();
       job.resolve({
         result: message.result,
@@ -262,20 +266,24 @@ export class EngineClient {
     }
   }
 
-  private wait(id: number): Promise<WorkerResponse> {
+  private wait(id: number, kind: ProgressKind): Promise<WorkerResponse> {
     return new Promise((resolve, reject) => {
       // Geometry cannot be interrupted, so a worker that is silent past the limit is replaced.
       const timer = setTimeout(
         () => this.restart(new Error('The geometry worker did not answer in time and was restarted.')),
         this.timeoutMs,
       );
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { kind, resolve, reject, timer });
     });
   }
 
   private handle(message: WorkerResponse): void {
     if (message.type === 'progress') {
-      this.onProgress?.(message.stage, message.value);
+      // Progress carries the request id, so a stage from an older job can be
+      // labelled with the job that actually produced it (or dropped once it
+      // is no longer pending).
+      const entry = this.pending.get(message.id);
+      if (entry) this.onProgress?.(message.stage, message.value, entry.kind);
       return;
     }
 

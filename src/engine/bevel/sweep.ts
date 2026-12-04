@@ -262,10 +262,6 @@ export function arcPoints(
 
 // --- sweep ------------------------------------------------------------------
 
-export function buildSweep(spec: SweepSpec): RawSolid | null {
-  return buildChainSweep([spec]);
-}
-
 type Ring = Vec3[] | Vec3; // full section, or the apex of a fade
 
 /**
@@ -445,7 +441,8 @@ export function buildChainSweep(specs: SweepSpec[], closed = false): RawSolid | 
       verts.push(ring[0], ring[1], ring[2]);
     }
   }
-  const M = (ids.find((x) => typeof x !== 'number') as number[]).length;
+  const firstFull = ids.find((x): x is number[] => Array.isArray(x));
+  const M = firstFull?.length ?? 0;
 
   const tris: number[] = [];
   for (let i = 0; i < ids.length - 1; i++) {
@@ -858,11 +855,6 @@ export function vertsOf(m: Manifold): Vec3[] {
 /** Keep { n·x ≤ c }. */
 export function keepBelow(m: Manifold, n: Vec3, c: number): Manifold {
   return m.trimByPlane([-n[0], -n[1], -n[2]], -c);
-}
-
-/** Keep { n·x ≥ c }. */
-export function keepAbove(m: Manifold, n: Vec3, c: number): Manifold {
-  return m.trimByPlane(n, c);
 }
 
 export interface BlendResult {

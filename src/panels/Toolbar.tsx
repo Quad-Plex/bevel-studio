@@ -33,6 +33,7 @@ export function Toolbar() {
   const redo = useApp((state) => state.redoSelection);
   const showPreview = useApp((state) => state.showPreview);
   const setShowPreview = useApp((state) => state.setShowPreview);
+  const hasPreview = useApp((state) => state.preview !== null);
   const showWireframe = useApp((state) => state.showWireframe);
   const setShowWireframe = useApp((state) => state.setShowWireframe);
   const smooth = useApp((state) => state.params.smoothing === 'creased');
@@ -46,7 +47,7 @@ export function Toolbar() {
   const orbiting = tool === 'orbit' || navHeld;
 
   return (
-    <div className="toolbar" role="toolbar" aria-label="Tools and view">
+    <div className="toolbar" role="group" aria-label="Tools and view">
       <div className="toolbar-group">
         <IconButton
           label="Select edges (S)"
@@ -88,9 +89,9 @@ export function Toolbar() {
       <Segmented
         size="sm"
         label="Compare original and bevel (C)"
-        value={showPreview ? 'bevel' : 'original'}
+        value={showPreview && hasPreview ? 'bevel' : 'original'}
         options={COMPARE_OPTIONS}
-        disabled={!hasSelection}
+        disabled={!hasSelection || !hasPreview}
         onChange={(value) => setShowPreview(value === 'bevel')}
       />
 

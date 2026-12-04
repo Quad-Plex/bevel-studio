@@ -2,12 +2,12 @@ import {
   useEffect,
   useRef,
   useState,
-  type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { MathUtils } from 'three';
 import type { MeshData } from '../engine/types';
 import { useApp } from '../state/store';
+import { Progress } from '../ui';
 import { useStlImport } from './import';
 import { SupersededError, type CreasedShading } from './meshClient';
 import { CREASE_ANGLE_DEGREES, DENSE_TRIANGLES } from './meshView';
@@ -47,7 +47,10 @@ export function Viewport() {
   const phase = useApp((state) => state.phase);
   const smoothing = useApp((state) => state.params.smoothing);
   const importingName = useApp((state) => state.importingName);
+  const progress = useApp((state) => state.progress);
   const storeError = useApp((state) => state.error);
+  const documentLost = useApp((state) => state.documentLost);
+  const setHelpOpen = useApp((state) => state.setHelpOpen);
   const brushing = useApp((state) => state.tool === 'select' && !state.navHeld);
 
   const importer = useStlImport();
@@ -181,52 +184,76 @@ export function Viewport() {
     importer.openPicker();
   }, [openRequest, importer]);
 
-  // Dropping outside the viewport must not navigate the window to the file.
+  // The whole window is the drop target, not just the canvas: dropping on the
+  // inspector, toolbar or hint bar must load the file too. A drop anywhere else
+  // must also never navigate the window to it.
   useEffect(() => {
-    const guard = (event: globalThis.DragEvent) => {
-      if (event.dataTransfer && Array.from(event.dataTransfer.types).includes('Files')) {
-        event.preventDefault();
+    const hasFiles = (event: globalThis.DragEvent): boolean =>
+      Boolean(event.dataTransfer && Array.from(event.dataTransfer.types).includes('Files'));
+
+    const onDragEnter = (event: globalThis.DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      dragDepth.current += 1;
+      setDragging(true);
+    };
+
+    const editableTarget = (event: globalThis.DragEvent): boolean => {
+      const element = event.target as Element | null;
+      return Boolean(element?.closest?.('input, textarea, [contenteditable="true"]'));
+    };
+
+    const onDragOver = (event: globalThis.DragEvent) => {
+      // A file drop must never navigate; a text drop over a text field is the
+      // browser's own business. Everywhere else, stop the navigation.
+      if (!hasFiles(event)) {
+        if (!editableTarget(event)) event.preventDefault();
+        return;
+      }
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+    };
+
+    const onDragLeave = () => {
+      // Every dragenter (the window and each element it passes over) has a
+      // matching dragleave; count down without asking the event for its types,
+      // which some browsers hide on leave.
+      dragDepth.current = Math.max(0, dragDepth.current - 1);
+      if (dragDepth.current === 0) setDragging(false);
+    };
+
+    const onDrop = (event: globalThis.DragEvent) => {
+      dragDepth.current = 0;
+      setDragging(false);
+      if (!hasFiles(event)) {
+        if (!editableTarget(event)) event.preventDefault();
+        return;
+      }
+      event.preventDefault();
+      // A drop behind the shortcuts dialog would replace the document with no
+      // visible cue; the dialog is modal.
+      if (useApp.getState().helpOpen) return;
+
+      const files = event.dataTransfer?.files;
+      if (files && files.length > 0) {
+        // loadFiles picks the first STL and reports the rest in a notice.
+        void importer.loadFiles(Array.from(files));
       }
     };
 
-    window.addEventListener('dragover', guard);
-    window.addEventListener('drop', guard);
+    window.addEventListener('dragenter', onDragEnter);
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('dragleave', onDragLeave);
+    window.addEventListener('drop', onDrop);
     return () => {
-      window.removeEventListener('dragover', guard);
-      window.removeEventListener('drop', guard);
+      window.removeEventListener('dragenter', onDragEnter);
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('dragleave', onDragLeave);
+      window.removeEventListener('drop', onDrop);
     };
-  }, []);
-
-  const hasFileDrag = (event: ReactDragEvent<HTMLDivElement>): boolean =>
-    Array.from(event.dataTransfer.types).includes('Files');
-
-  const onDragEnter = (event: ReactDragEvent<HTMLDivElement>) => {
-    if (!hasFileDrag(event)) return;
-    event.preventDefault();
-    dragDepth.current += 1;
-    setDragging(true);
-  };
-
-  const onDragOver = (event: ReactDragEvent<HTMLDivElement>) => {
-    if (!hasFileDrag(event)) return;
-    event.preventDefault();
-    event.dataTransfer.dropEffect = 'copy';
-  };
-
-  const onDragLeave = () => {
-    dragDepth.current = Math.max(0, dragDepth.current - 1);
-    if (dragDepth.current === 0) setDragging(false);
-  };
-
-  const onDrop = (event: ReactDragEvent<HTMLDivElement>) => {
-    event.preventDefault();
-    dragDepth.current = 0;
-    setDragging(false);
-
-    if (event.dataTransfer.files.length > 0) {
-      void importer.loadFiles(Array.from(event.dataTransfer.files));
-    }
-  };
+    // loadFiles is a stable useCallback; the importer object is not.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [importer.loadFiles]);
 
   const onStageDoubleClick = (event: ReactMouseEvent<HTMLDivElement>) => {
     const controller = controllerRef.current;
@@ -237,6 +264,7 @@ export function Viewport() {
 
   const hasMesh = Boolean(previewMesh ?? baseMesh);
   const busy = phase === 'importing' || building;
+  const importProgress = progress?.job === 'import' ? progress : null;
   const error =
     importer.error ?? (storeError && storeError !== dismissedError ? storeError : null);
 
@@ -249,14 +277,10 @@ export function Viewport() {
     <div
       className={`vp${dragging ? ' is-dragging' : ''}`}
       aria-busy={busy}
-      onDragEnter={onDragEnter}
-      onDragOver={onDragOver}
-      onDragLeave={onDragLeave}
-      onDrop={onDrop}
     >
       <div
         ref={hostRef}
-        className={`vp-stage${edges && brushing ? ' has-brush' : ''}`}
+        className={`vp-stage${!documentLost && edges && brushing ? ' has-brush' : ''}`}
         onDoubleClick={onStageDoubleClick}
         {...selection}
       />
@@ -310,6 +334,13 @@ export function Viewport() {
                 >
                   Try the sample hook
                 </button>
+                <button
+                  type="button"
+                  className="vp-link vp-link--help"
+                  onClick={() => setHelpOpen(true)}
+                >
+                  Keyboard and mouse (?)
+                </button>
 
                 <p className="vp-foot">
                   <span className="vp-foot-mono">STL · binary or ASCII · millimetres</span>
@@ -330,9 +361,18 @@ export function Viewport() {
                 </h1>
                 <p className="vp-sub">
                   {phase === 'importing'
-                    ? 'Parsing triangles and measuring the model.'
+                    ? importProgress
+                      ? 'Large files can take a few seconds.'
+                      : 'Parsing triangles and measuring the model.'
                     : 'Building the shaded view.'}
                 </p>
+                {phase === 'importing' && (
+                  <div className="vp-progress">
+                    {importProgress && (
+                      <Progress value={importProgress.value} label={importProgress.stage} />
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           )}

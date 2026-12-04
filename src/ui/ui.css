@@ -341,7 +341,7 @@
 }
 
 .bs-value--input:focus-within {
-  border-color: var(--accent-line);
+  border-color: var(--accent);
   background: rgba(255, 255, 255, 0.09);
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
@@ -365,6 +365,10 @@
 }
 
 .bs-seg.is-disabled {
+  opacity: 0.5;
+}
+
+.bs-toggle.is-disabled {
   opacity: 0.5;
 }
 

@@ -6,6 +6,74 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.11.1] — 2026-12-04
+
+An editor-polish and correctness release. Import and export now show the engine's
+progress, the result checks and lost-worker state tell the truth, a file can be
+dropped anywhere in the window, unsaved selections are protected, and the engine
+handles ASCII-looking STL headers, far-from-origin repair, shared-corner crossings
+and zero-area triangles correctly.
+
+### Added
+
+- The import and export cards show the engine's actual stage and progress, so a
+  large file, the export crossing check and a slow write no longer look frozen.
+- Dropping a file anywhere in the window loads it; dropping several files loads
+  the first STL and says the rest were ignored, and a drop during an import says
+  why it was not taken.
+- Unsaved edge selections are protected: the browser tab asks before closing,
+  opening another file asks before replacing a changed selection, and the title
+  shows a dot.
+- A Reset button restores the bevel width, segments, profile and Auto-limit
+  without changing the shading choice.
+- The shortcuts dialog lists each action separately, including right-drag remove,
+  `Ctrl`+`Y` redo and both brush keys.
+
+### Fixed
+
+- A non-watertight file is left unselected: the app no longer starts a preview the
+  kernel must refuse, and the notes and export footer say the result cannot be
+  exported instead of claiming beveling is disabled.
+- Selection keys (`A`, `[`, `]`, undo/redo) no longer change the selection behind
+  the shortcuts dialog or stop working while a range slider has focus.
+- The Checks panel no longer says a result is ready while a newer one is being
+  computed, when its triangles cross, when zero-area triangles remain, or after
+  the geometry worker lost the document. A lost document disables export and
+  previews and stays on screen only as a reference.
+- `Ctrl`+`S` commits a focused width or profile field before exporting, so the
+  written file matches the value on screen.
+- Progress from a preview no longer appears in a new import's loading card, and a
+  mid-stroke worker loss no longer leaves the camera locked.
+- An export that finishes after a new edit no longer clears the unsaved marker
+  for that edit, and a file over the 2 GB limit is refused before it is read.
+- The import note about merged shells reports how many shells became how many
+  solids, instead of always claiming one.
+- The Auto-limit note no longer tells you to turn Auto-limit off when it is
+  already off.
+- The Original/Bevel switch shows the result actually on screen, and `C` does
+  nothing until a preview exists. A cancelled export no longer appears as a
+  successful one, and success notices no longer cover an error toast or stretch
+  over the model on a narrow window.
+- Editing a bevel no longer leaves the previous preview's crossing or degenerate
+  refusal blocking `Ctrl`+`S`; the worker judges the new parameters, and the old
+  numbers stay dimmed until the new result arrives.
+- Binary STL detection accepts a file whose header contains an ASCII keyword or
+  which has trailing bytes, and long ASCII preambles no longer misread the file.
+- Repair handles corners separated by one float32 step far from the origin, and
+  the sliver nudge on such parts moves a corner by a local distance instead of
+  hundreds of microns.
+- A bevel plan with no usable sweeps no longer enters the narrowing retries or
+  reports a width that was not applied.
+- Export refuses a result with zero-area triangles, and the self-intersection
+  check no longer skips a pair of triangles that share one vertex.
+
+### Changed
+
+- `tsc` now fails on unused locals and parameters, and the desktop CI job runs
+  the full Rust test target. The viewport and architecture docs match the
+  triangle counts, stress shape count, shading cutoff and contact shadow the
+  code actually has.
+
 ## [0.10.1] — 2026-12-01
 
 The six known issues of 0.10.0, worked through one by one on the shapes that showed them

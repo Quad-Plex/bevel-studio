@@ -104,7 +104,7 @@ export interface AnalysisResult {
 export interface BevelParams {
   /** fillet radius in mm; UI calls it width */
   width: number;
-  /** 1 = chamfer, 2..8 = rounded */
+  /** 1 = chamfer, 2..8 = rounded in the UI; the kernel accepts up to 12 */
   segments: number;
   /** 0.0 .. 1.0, 0.5 = circular */
   profile: number;

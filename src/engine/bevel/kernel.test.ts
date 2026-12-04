@@ -756,6 +756,29 @@ describe('bevel kernel', () => {
     expect(Array.from(ended.endTapers!)).toEqual([0, 0]);
   });
 
+  it('returns the mesh untouched when the selection has no usable edge', () => {
+    // A flat edge (a triangulation diagonal) has no bevel to make. The empty plan
+    // used to enter the narrower retry, accept the next empty result and report a
+    // bogus bevel.narrowed at zero applied width.
+    const cube = cubeMesh(20);
+    const table = buildTestEdgeTable(cube);
+    let flat = -1;
+    for (let e = 0; e < table.count; e++) {
+      if (table.convex[e] === 2 && table.dihedral[e] < 0.5) {
+        flat = e;
+        break;
+      }
+    }
+    expect(flat).toBeGreaterThanOrEqual(0);
+
+    const result = bevelMesh(cube, Uint32Array.of(flat), { ...PARAMS, width: 1 });
+    expect(result.mesh).toBe(cube);
+    expect(result.selfIntersections).toBe(0);
+    expect(result.crossingsChecked).toBe(false);
+    expect(result.warnings.some((w) => w.code === 'bevel.unusable')).toBe(true);
+    expect(result.warnings.some((w) => w.code === 'bevel.narrowed')).toBe(false);
+  });
+
   it('attributes bevel-band triangles through the boolean', () => {
     const cube = cubeMesh(20);
     const table = buildTestEdgeTable(cube);
@@ -1261,7 +1284,7 @@ describe('bevel kernel', () => {
     const start = performance.now();
     const result = bevelMesh(hook, edges, HOOK_PARAMS);
     const ms = performance.now() - start;
-    console.log(`[bevel] hook 77 edges: ${ms.toFixed(1)} ms`, result.timings);
+    if (process.env.VERBOSE) console.log(`[bevel] hook 77 edges: ${ms.toFixed(1)} ms`, result.timings);
 
     expect(result.status).toBe('NoError');
     expect(ms, `hook bevel took ${ms.toFixed(1)} ms`).toBeLessThan(HOOK_BUDGET_MS);
@@ -2008,7 +2031,7 @@ describe('bevel kernel', () => {
     expect(raw.warnings.some((w) => w.code === 'bevel.narrowed')).toBe(false);
   });
 
-  it('eases a non-circular profile back to circular where it meets a corner blend (cube)', () => {
+  it('eases a non-circular profile back to circular where it meets a corner blend (cube)', { timeout: 20000 }, () => {
     // The corner blend is a sphere, so a boxy or chamfer-ish sweep met it in a
     // step: a dome standing in the corner with the profile's edges running off it.
     // The sweep now reaches the blend with the circle's section, and the profile

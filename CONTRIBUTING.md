@@ -34,7 +34,8 @@ is the run to compare; it prints the failing cases so they can be replayed).
 | `npm run typecheck` | `tsc --noEmit` over `src/` and `tools/` |
 | `npm run check` | Typecheck and tests |
 | `npm run acceptance` | Reference bevel gate, exits non-zero on drift |
-| `npm run stress` | Random selections, widths and profiles over ~35 shapes; lists every invalid result |
+| `npm run stress` | Random selections, widths and profiles over 38 shapes; lists every invalid result |
+| `npm run hostile` | Damaged and awkward files through import and kernel; `ONLY=` and `SET=extra` subset it |
 | `npm run bench` | 1.08 M-triangle import and bevel benchmark |
 | `npm run desktop:linux` | Portable Linux AppImage in `dist-desktop/` |
 | `npm run desktop:windows` | Portable Windows `.exe` in `dist-desktop/` (cross-built on Linux with `cargo-xwin`) |

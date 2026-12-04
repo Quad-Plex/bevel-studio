@@ -6,6 +6,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { Ray, Vector3 } from 'three';
+import { isTextEntry } from '../app/keyboard';
 import { useApp } from '../state/store';
 import { brushableEdges, edgesInBrush } from './brush';
 import type { HoverMode } from './edgeView';
@@ -60,6 +61,7 @@ export function useEdgeSelection(
   const filter = useApp((state) => state.brush.filter);
   const radius = useApp((state) => state.brush.radius);
   const brushing = useApp((state) => state.tool === 'select' && !state.navHeld);
+  const documentLost = useApp((state) => state.documentLost);
 
   useEffect(() => {
     // a large part's tree arrives from a worker a moment after the mesh is set
@@ -109,24 +111,19 @@ export function useEdgeSelection(
   }, []);
 
   useEffect(() => {
-    const isEditable = (target: EventTarget | null): boolean => {
-      const element = target as HTMLElement | null;
-      return Boolean(
-        element &&
-          (element.isContentEditable ||
-            element.tagName === 'INPUT' ||
-            element.tagName === 'TEXTAREA' ||
-            element.tagName === 'SELECT'),
-      );
-    };
-
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Alt') {
         pointer.current.alt = true;
         scheduleHover();
       }
-      if (isEditable(event.target)) return;
+      if (isTextEntry(event.target)) return;
       const state = useApp.getState();
+      // The shortcuts dialog is modal: its keys (including A and Ctrl+Z) must not
+      // change the selection behind it. `useShortcuts` stops the rest the same way.
+      if (state.helpOpen) return;
+      // A lost document cannot be exported or previewed; do not accumulate edits
+      // that can never be saved.
+      if (state.documentLost) return;
 
       if (event.key === '[' || event.key === ']') {
         event.preventDefault();
@@ -177,6 +174,27 @@ export function useEdgeSelection(
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // A worker loss can arrive mid-stroke, when no pointerup will ever come.
+  // End the stroke, release the capture and hand camera control back here.
+  useEffect(() => {
+    if (!documentLost) return;
+    const active = paint.current;
+    paint.current = null;
+    if (active) {
+      stageRef.current?.releasePointerCapture?.(active.pointerId);
+      useApp.getState().settleSelection();
+    }
+    pointer.current.over = false;
+    const controller = getActiveViewport();
+    if (controller) {
+      controller.controls.enabled = true;
+      controller.edgeView.setHover(null);
+    }
+    updateRing(false, false, 0);
+    // updateRing only reads refs and the store
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [documentLost]);
 
   /** Edges under the ring swept from (x0, y0) to (x1, y1), client pixels. */
   function brushHits(x0: number, y0: number, x1: number, y1: number, out: number[]): number[] {
@@ -246,6 +264,7 @@ export function useEdgeSelection(
       const state = useApp.getState();
       const show =
         pointer.current.over &&
+        !state.documentLost &&
         Boolean(state.edges) &&
         Boolean(state.selected) &&
         state.tool === 'select' &&
@@ -268,6 +287,9 @@ export function useEdgeSelection(
   }
 
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    // A lost document has no selectable edges; do not start a stroke that
+    // cannot be committed (pointer-up still runs for any stroke already active).
+    if (useApp.getState().documentLost) return;
     if (event.button !== 0 && event.button !== 2) return;
     const state = useApp.getState();
     // A press on the canvas takes keyboard focus off any sidebar control, so
@@ -295,6 +317,9 @@ export function useEdgeSelection(
   };
 
   const onPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    // A stroke that was active when the worker was lost must stop painting;
+    // the documentLost effect ends it and restores the camera.
+    if (useApp.getState().documentLost) return;
     pointer.current.x = event.clientX;
     pointer.current.y = event.clientY;
     pointer.current.alt = event.altKey;

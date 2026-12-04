@@ -13,6 +13,11 @@ function meshOf(triangles: number[][][]): MeshData {
   return { positions: new Float32Array(positions), indices: new Uint32Array(indices) };
 }
 
+/** A mesh whose triangles share vertex ids, as a repaired surface does. */
+function indexedMesh(positions: number[], indices: number[]): MeshData {
+  return { positions: new Float32Array(positions), indices: new Uint32Array(indices) };
+}
+
 describe('self-intersection gate', () => {
   it('reports two triangles that genuinely cross', () => {
     const mesh = meshOf([
@@ -20,6 +25,47 @@ describe('self-intersection gate', () => {
       [[2, -5, -5], [2, 5, -5], [2, 0, 5]],
     ]);
     expect(countSelfIntersections(mesh)).toBe(1);
+  });
+
+  it('reports a triangle stabbing one that shares only its corner', () => {
+    // The second triangle has the first triangle's corner as its own, and stabs
+    // through the first at (0.2, 0.2, 0). The shared corner used to skip the pair.
+    const mesh = indexedMesh([0, 0, 0, 1, 0, 0, 0, 1, 0, 0.2, 0.2, -1, 0.2, 0.2, 1], [0, 1, 2, 0, 3, 4]);
+    expect(countSelfIntersections(mesh)).toBe(1);
+  });
+
+  it('reports the same shared-corner crossing when the corner is duplicated', () => {
+    // The same geometry with distinct ids goes through the ordinary test, so the
+    // shared-vertex path must reach the same verdict.
+    const mesh = meshOf([
+      [[0, 0, 0], [1, 0, 0], [0, 1, 0]],
+      [[0, 0, 0], [0.2, 0.2, -1], [0.2, 0.2, 1]],
+    ]);
+    expect(countSelfIntersections(mesh)).toBe(1);
+  });
+
+  it('does not report two triangles that share an edge and fold away from it', () => {
+    const mesh = indexedMesh([0, 0, 0, 1, 0, 0, 0, 1, 0, 0.5, -0.5, -1], [0, 1, 2, 0, 1, 3]);
+    expect(countSelfIntersections(mesh)).toBe(0);
+  });
+
+  it('does not report two triangles that share only a corner and merely touch there', () => {
+    const mesh = indexedMesh([0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 1, 2, 1, 2], [0, 1, 2, 0, 3, 4]);
+    expect(countSelfIntersections(mesh)).toBe(0);
+  });
+
+  it('does not report a vertex-neighbour pair whose planes cross beside the shared corner', () => {
+    // The free corners of each triangle straddle the other's plane, but the two
+    // sheets leave the shared corner in opposite directions and only meet there.
+    const mesh = indexedMesh([0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, -1, -2, -2, 1], [0, 1, 2, 0, 3, 4]);
+    expect(countSelfIntersections(mesh)).toBe(0);
+  });
+
+  it('does not report a shared-corner crossing whose smaller triangle is a speck', () => {
+    // The reproducer at a tenth of the size: the second triangle is under 20 µm
+    // across, so the speck policy still applies to vertex neighbours.
+    const mesh = indexedMesh([0, 0, 0, 0.01, 0, 0, 0, 0.01, 0, 0.002, 0.002, -0.01, 0.002, 0.002, 0.01], [0, 1, 2, 0, 3, 4]);
+    expect(countSelfIntersections(mesh)).toBe(0);
   });
 
   it('reports two coplanar triangles that overlap in area', () => {

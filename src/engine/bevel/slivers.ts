@@ -479,14 +479,26 @@ export function cleanSlivers(
         }
       }
       if (!best || !(far > 0)) continue;
-      let reach = 0;
-      for (const v of [pb, pc, point(a)]) for (let i = 0; i < 3; i++) reach = Math.max(reach, Math.abs(v[i]));
-      // Each corner by its own distance (1 to 4 times the least, from the golden ratio): corners of a run
-      // along one line that all moved alike would still be on a line.
-      const step = Math.max(NUDGE_MIN, 8 * 1.2e-7 * reach) * (1 + 3 * ((b * 0.6180339887498949) % 1));
-      pos[b * 3] = pb[0] + (best[0] / far) * step;
-      pos[b * 3 + 1] = pb[1] + (best[1] / far) * step;
-      pos[b * 3 + 2] = pb[2] + (best[2] / far) * step;
+      // The move is local: its scale is the triangle's own size, not how far the
+      // part sits from the origin (a corner at 1e5 mm used to move 0.27 mm, which
+      // is a dent). The caps keep it inside the geometry already there: a twentieth
+      // of the long edge and a quarter of the sound neighbour's height.
+      const local = Math.max(l, far);
+      let step = Math.max(NUDGE_MIN, 8 * 1.2e-7 * local) * (1 + 3 * ((b * 0.6180339887498949) % 1));
+      step = Math.min(step, 0.05 * l, 0.25 * far);
+      const nx = pb[0] + (best[0] / far) * step;
+      const ny = pb[1] + (best[1] / far) * step;
+      const nz = pb[2] + (best[2] / far) * step;
+      pos[b * 3] = nx;
+      pos[b * 3 + 1] = ny;
+      pos[b * 3 + 2] = nz;
+      // At a far coordinate the move may be below one float32 step and round back
+      // to where it was: that is not a nudge, and must not be reported as one.
+      if (
+        Math.fround(nx) === pb[0] &&
+        Math.fround(ny) === pb[1] &&
+        Math.fround(nz) === pb[2]
+      ) continue;
       moved.add(b);
       nudged++;
     }

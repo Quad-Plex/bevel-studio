@@ -86,11 +86,25 @@ export function repairMesh(input: MeshData): RepairResult {
   //   as debris: a cube with its corners 3e-4 mm apart came back with no volume at all.
   //   Weld again, a little looser each time.
   const diagonal = Math.hypot(...bboxSize(input));
+  // Opposite one-ULP perturbations of a float32 coordinate are about two 2⁻²³ of
+  // that coordinate apart: at 1e5 mm, 0.0156 mm, more than the fixed retries reach.
+  // Let the weld follow the coordinate's own resolution, but no further than a
+  // hundredth of the part's diagonal, where it would start merging real features.
+  const floatCap = Math.min(WELD_FLOAT32_REACH * bboxReach(input), WELD_RETRY_MAX_RELATIVE * diagonal);
+  const cap = Math.max(WELD_RETRY_RELATIVE * diagonal, floatCap);
+  const retries: number[] = [];
+  for (const tolerance of WELD_RETRIES) {
+    if (tolerance > cap) break;
+    retries.push(tolerance);
+  }
+  // Only the float32 term is worth a weld of its own: the diagonal term is a bound,
+  // and welding at it on a large part could merge features that are really there.
+  const last = retries.length > 0 ? retries[retries.length - 1] : WELD_TOLERANCE;
+  if (floatCap > last) retries.push(floatCap);
   // (Without the collapse only differs from with it when the collapse had something to do.)
   const collapsed = best.stats.sliverTriangles > 0;
   const tries: [number, boolean][] = collapsed ? [[WELD_TOLERANCE, false]] : [];
-  for (const tolerance of WELD_RETRIES) {
-    if (tolerance > WELD_RETRY_RELATIVE * diagonal) break;
+  for (const tolerance of retries) {
     tries.push([tolerance, true]);
     if (collapsed) tries.push([tolerance, false]);
   }
@@ -118,6 +132,10 @@ function betterRepair(a: RepairResult, b: RepairResult): boolean {
 /** Weld tolerances (mm) tried, in turn, when the first repair leaves the mesh open, and the most of the part's diagonal they may reach. */
 const WELD_RETRIES = [1e-3, 3e-3, 1e-2];
 const WELD_RETRY_RELATIVE = 3e-4;
+/** Four float32 steps at the coordinate: opposite one-ULP corners need at most about this. */
+const WELD_FLOAT32_REACH = 4 * 2 ** -23;
+/** A retry weld may never be more than this share of the part's diagonal. */
+const WELD_RETRY_MAX_RELATIVE = 0.01;
 /** Above this many triangles a second repair would cost more than an open mesh is worth. */
 const WELD_RETRY_MAX_TRIANGLES = 400_000;
 
@@ -139,6 +157,17 @@ function bboxSize(mesh: MeshData): [number, number, number] {
     }
   }
   return p.length === 0 ? [0, 0, 0] : [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+}
+
+/** The largest finite absolute coordinate of the mesh. */
+function bboxReach(mesh: MeshData): number {
+  let reach = 0;
+  const p = mesh.positions;
+  for (let i = 0; i < p.length; i++) {
+    const value = Math.abs(p[i]);
+    if (Number.isFinite(value) && value > reach) reach = value;
+  }
+  return reach;
 }
 
 function meshVolume(mesh: MeshData): number {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { EngineClient, SupersededError } from './client';
+import { EngineClient, SupersededError, type ProgressKind } from './client';
 import { edgeTableToBuffers, type WorkerRequest, type WorkerResponse } from './protocol';
 import { DEFAULT_BEVEL, type EdgeTable } from './types';
 
@@ -67,12 +67,16 @@ function previewed(id: number): WorkerResponse {
   };
 }
 
-function setup(timeoutMs = 60_000) {
+function setup(
+  timeoutMs = 60_000,
+  onProgress?: (stage: string, value: number, kind: ProgressKind) => void,
+) {
   FakeWorker.all = [];
   const restarts: string[] = [];
   const client = new EngineClient({
     createWorker: () => new FakeWorker() as unknown as Worker,
     timeoutMs,
+    onProgress,
     onRestart: (outcome) => restarts.push(outcome),
   });
   return { client, restarts, worker: () => FakeWorker.all[FakeWorker.all.length - 1] };
@@ -120,6 +124,26 @@ describe('engine client', () => {
 
     worker().reply(previewed(previews()[1].id));
     await expect(third).resolves.toMatchObject({ bevelFaces: expect.any(Uint8Array) });
+  });
+
+  it('labels progress with the job that produced it and drops unknown requests', async () => {
+    const seen: ProgressKind[] = [];
+    const { client, worker } = setup(60_000, (_stage, _value, kind) => seen.push(kind));
+
+    const opening = client.importStl(file(1), 'part.stl');
+    const importId = worker().last('import').id;
+    worker().reply({ id: importId, type: 'progress', stage: 'Reading triangles', value: 0.1, epoch: 0 });
+    worker().reply({ id: 9999, type: 'progress', stage: 'Stale', value: 0.9, epoch: 0 });
+    expect(seen).toEqual(['import']);
+    worker().reply(imported(importId, 1));
+    await opening;
+
+    const running = client.preview(Uint32Array.of(1), DEFAULT_BEVEL);
+    const previewId = worker().last('preview').id;
+    worker().reply({ id: previewId, type: 'progress', stage: 'Building bevel', value: 0.4, epoch: 1 });
+    expect(seen).toEqual(['import', 'preview']);
+    worker().reply(previewed(previewId));
+    await running;
   });
 
   it('hands the worker its own copy of the selection', async () => {

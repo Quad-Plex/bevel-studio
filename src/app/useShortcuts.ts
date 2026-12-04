@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { exportModel } from '../state/export';
 import { countSelected, useApp } from '../state/store';
 import { getActiveViewport } from '../viewport/registry';
+import { isTextEntry } from './keyboard';
 
 /** Keys that already do something on a focused control; never hijack them there. */
 function isInteractive(target: EventTarget | null): boolean {
@@ -12,15 +13,13 @@ function isInteractive(target: EventTarget | null): boolean {
   return ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A', 'SUMMARY'].includes(element.tagName);
 }
 
-function isTextEntry(target: EventTarget | null): boolean {
-  const element = target as HTMLElement | null;
-  if (!element || !element.tagName) return false;
-  if (element.isContentEditable) return true;
-  if (element.tagName === 'TEXTAREA' || element.tagName === 'SELECT') return true;
-  if (element.tagName !== 'INPUT') return false;
-  // Range sliders and checkboxes do not take typed text; letters still work.
-  const type = (element as HTMLInputElement).type;
-  return type !== 'range' && type !== 'checkbox' && type !== 'button';
+/**
+ * Width and Profile keep a local draft until the field blurs. A file command
+ * runs from a keydown, so commit the draft synchronously first: Ctrl+S must
+ * export what is on screen, not the value the store still holds behind it.
+ */
+function commitFocusedEdit(): void {
+  if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
 }
 
 /**
@@ -61,11 +60,16 @@ export function useShortcuts(): void {
       // File commands work even from a text field.
       if (mod && !event.altKey && key === 'o') {
         event.preventDefault();
+        // Replacing the document while it is being read would only fail; the
+        // button is disabled too.
+        if (state.phase === 'importing') return;
+        commitFocusedEdit();
         state.requestOpen();
         return;
       }
       if (mod && !event.altKey && key === 's') {
         event.preventDefault();
+        commitFocusedEdit();
         void exportModel();
         return;
       }
@@ -101,9 +105,10 @@ export function useShortcuts(): void {
           state.setShowWireframe(!state.showWireframe);
           break;
         case 'c':
-          // The toolbar's Original / Bevel switch is disabled without a selection;
-          // the key must not flip it behind the user's back.
+          // The toolbar's Original / Bevel switch is disabled without a selection
+          // or a result; the key must not flip it behind the user's back.
           if (!state.edges || countSelected(state.selected) === 0) return;
+          if (!state.preview) return;
           event.preventDefault();
           state.setShowPreview(!state.showPreview);
           break;

@@ -142,6 +142,35 @@ describe('cleanSlivers', () => {
     expect(corner[0][1]).toBeLessThan(1e-4);
   });
 
+  it('nudges a triangle of no area near 1e5 mm by a local step, not by its distance from the origin', () => {
+    const base = [0, 0, 0, 5, 0, 0, 10, 0, 0, 5, -0.00001, 0, 7, 5, 0, 2, 4, 0];
+    const indices = new Uint32Array([0, 2, 1, 0, 3, 2, 0, 1, 5, 1, 4, 5, 1, 2, 4]);
+    // x is the triangle's long axis, so the tiny y offset that makes it degenerate
+    // is still representable beside the large coordinate.
+    const positions = new Float32Array(base);
+    for (let i = 0; i < positions.length; i += 3) positions[i] += 1e5;
+    const result = cleanSlivers(positions, indices, null);
+    expect(result).not.toBeNull();
+    expect(result!.nudged).toBe(1);
+    expect(result!.merged).toBe(0);
+    expect(altitude(result!.positions, result!.indices, 0)).toBeGreaterThan(4e-6);
+    const corner = Array.from({ length: result!.positions.length / 3 }, (_, i) =>
+      Array.from(result!.positions.slice(i * 3, i * 3 + 3)),
+    ).filter((v) => Math.abs(v[0] - (1e5 + 5)) < 1e-6 && v[1] > 1e-6);
+    expect(corner.length).toBe(1);
+    // ~2.85e-5 mm: a local step. The old scale moved it by ~0.27 mm.
+    expect(corner[0][1]).toBeLessThan(1e-4);
+
+    // Translated along every axis too: the move is lost in float32 at that distance,
+    // but no corner may be left a visible dent off the line either.
+    const far = new Float32Array(base);
+    for (let i = 0; i < far.length; i++) far[i] += 1e5;
+    // The move is smaller than one float32 step at 1e5 mm on every axis, so it
+    // rounds back; nothing changed and the cleanup reports nothing.
+    const away = cleanSlivers(far, indices, null);
+    expect(away).toBeNull();
+  });
+
   it('only merges and nudges at level 0, and scales its limits down for a narrow bevel', () => {
     // the first sliver of this file: a flip at the full level, nothing at level 0
     const positions = new Float32Array([0, 0, 0, 10, 0, 0, 5, -0.0002, 0, 5, 5, 0]);

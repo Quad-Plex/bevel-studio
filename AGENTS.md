@@ -40,6 +40,7 @@ npm run version:check -- 0.9.0  # fail if they disagree
   `npm run stress` against `SEEDS=30 CLAMP=on` rather than expecting zero
   failures. The hook perf guard defaults to 2000 ms so a loaded runner cannot
   block CI; set `BEVEL_HOOK_BUDGET_MS` to tighten it on a known-fast machine.
+  The 100k-triangle analyze guard follows `PERF_BUDGET_MS` (default 8000 ms).
 - Browser checks (`tools/e2e-*.mjs`, `tools/shot.mjs`) are manual, not CI. Start
   `npm run preview -- --port 4173`; Chrome is auto-detected (set `CHROME_PATH`
   to override). `tools/e2e-survey.mjs` drives the app on any STL like a person (drop,

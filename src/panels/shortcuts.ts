@@ -20,10 +20,13 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
     title: 'Select edges',
     items: [
       { combos: [['Click'], ['Drag']], label: 'Add the edges under the brush' },
-      { combos: [['Right-click'], ['Alt', 'Click']], label: 'Remove them again' },
-      { combos: [['['], [']']], label: 'Smaller / larger brush' },
-      { combos: [['A'], ['Shift', 'A']], label: 'Select / deselect all detected outside edges' },
-      { combos: [['Ctrl', 'Z'], ['Ctrl', 'Shift', 'Z']], label: 'Undo / redo selection' },
+      { combos: [['Right-click'], ['Right-drag'], ['Alt', 'Click']], label: 'Remove them again' },
+      { combos: [['[']], label: 'Smaller brush' },
+      { combos: [[']']], label: 'Larger brush' },
+      { combos: [['A']], label: 'Select all detected outside edges' },
+      { combos: [['Shift', 'A']], label: 'Deselect all detected outside edges' },
+      { combos: [['Ctrl', 'Z']], label: 'Undo selection' },
+      { combos: [['Ctrl', 'Shift', 'Z'], ['Ctrl', 'Y']], label: 'Redo selection' },
     ],
   },
   {

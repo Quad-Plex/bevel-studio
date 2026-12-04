@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { ProgressKind } from '../engine/client';
 import {
   DEFAULT_BEVEL,
   EDGE_CANDIDATE,
@@ -76,8 +77,15 @@ export interface AppStore {
   showPreview: boolean;
   showWireframe: boolean;
   brush: BrushSettings;
-  progress: { stage: string; value: number } | null;
+  /** Stage of the running job; `job` keeps one job's progress out of another's UI. */
+  progress: { stage: string; value: number; job: ProgressKind } | null;
   error: string | null;
+  /** The geometry worker lost the open file and it could not be restored. */
+  documentLost: boolean;
+  /** Whether the open document has edits that are not in an exported file. */
+  dirty: boolean;
+  /** Bumped on every document edit; an export started before an edit must not clear `dirty`. */
+  editVersion: number;
 
   tool: Tool;
   /** True while Space is held: the camera gets the pointer whatever the tool is. */
@@ -132,8 +140,14 @@ export interface AppStore {
   setShowPreview(on: boolean): void;
   setShowWireframe(on: boolean): void;
   setError(message: string | null): void;
+  /** The open document is gone with its worker and must be imported again. */
+  setDocumentLost(): void;
   setBeveling(on: boolean): void;
-  setProgress(progress: { stage: string; value: number } | null): void;
+  setProgress(progress: { stage: string; value: number; job: ProgressKind } | null): void;
+  /** A successful export put the current edits in a file. Pass the version captured at export start. */
+  markSaved(editVersion?: number): void;
+  /** Restore the bevel values to their defaults, keeping the current shading choice. */
+  resetParams(): void;
   reset(): void;
 }
 
@@ -143,18 +157,26 @@ function sameMask(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
+/** The shown result no longer matches the selection or parameters; export waits for the worker. */
+function stalePreview(preview: PreviewState | null): PreviewState | null {
+  return preview && !preview.stale ? { ...preview, stale: true } : preview;
+}
+
 /**
  * Replace the selection as one undoable step. A request that changes nothing
  * (Select all when everything is already selected) leaves no history entry.
  * Reads the store at call time, so it can sit above `useApp`'s definition.
  */
 function commitSelection(next: Uint8Array): void {
-  const { selected, history } = useApp.getState();
-  if (!selected || sameMask(selected, next)) return;
+  const { selected, history, editVersion, preview, documentLost } = useApp.getState();
+  if (!selected || documentLost || sameMask(selected, next)) return;
   useApp.setState({
     selected: next,
     history: [...history, selected.slice()].slice(-HISTORY_LIMIT),
     future: [],
+    dirty: true,
+    editVersion: editVersion + 1,
+    preview: stalePreview(preview),
   });
 }
 
@@ -175,6 +197,9 @@ export const useApp = create<AppStore>((set, get) => ({
   brush: { radius: 14, filter: 'all' },
   progress: null,
   error: null,
+  documentLost: false,
+  dirty: false,
+  editVersion: 0,
 
   tool: 'select',
   navHeld: false,
@@ -200,23 +225,31 @@ export const useApp = create<AppStore>((set, get) => ({
     if (selected && top && sameMask(top, selected)) set({ history: history.slice(0, -1) });
   },
   undoSelection: () => {
-    const { selected, history, future } = get();
+    if (get().documentLost) return;
+    const { selected, history, future, editVersion, preview } = get();
     const previous = history[history.length - 1];
     if (!selected || !previous) return;
     set({
       selected: previous,
       history: history.slice(0, -1),
       future: [...future, selected.slice()],
+      dirty: true,
+      editVersion: editVersion + 1,
+      preview: stalePreview(preview),
     });
   },
   redoSelection: () => {
-    const { selected, history, future } = get();
+    if (get().documentLost) return;
+    const { selected, history, future, editVersion, preview } = get();
     const next = future[future.length - 1];
     if (!selected || !next) return;
     set({
       selected: next,
       history: [...history, selected.slice()].slice(-HISTORY_LIMIT),
       future: future.slice(0, -1),
+      dirty: true,
+      editVersion: editVersion + 1,
+      preview: stalePreview(preview),
     });
   },
   setExporting: (exporting) => set({ exporting }),
@@ -227,12 +260,22 @@ export const useApp = create<AppStore>((set, get) => ({
 
   // The name being read is kept apart from `fileName`: the open document keeps
   // its own name until the new one has actually loaded.
-  beginImport: (name) => set({ phase: 'importing', importingName: name, error: null }),
+  beginImport: (name) =>
+    set({ phase: 'importing', importingName: name, error: null, progress: null }),
 
   setImported: (fileName, mesh, edges, meta, warnings, repairs = []) => {
     const selected = new Uint8Array(edges.count);
-    for (let i = 0; i < edges.count; i++) {
-      if (edges.flags[i] & EDGE_CANDIDATE) selected[i] = 1;
+    // Monotonic across documents: an export started before this import must not
+    // match the new document's edit version and clear its unsaved marker.
+    const editVersion = get().editVersion + 1;
+    // A mesh that is still open (a hole too large to repair, debris) cannot be
+    // beveled or exported; selecting its edges would only start a preview the
+    // kernel must refuse. The notes say why, and the buttons stay available for
+    // a deliberate attempt.
+    if (meta.watertight) {
+      for (let i = 0; i < edges.count; i++) {
+        if (edges.flags[i] & EDGE_CANDIDATE) selected[i] = 1;
+      }
     }
     set({
       phase: 'ready',
@@ -251,6 +294,9 @@ export const useApp = create<AppStore>((set, get) => ({
       preview: null,
       progress: null,
       error: null,
+      documentLost: false,
+      dirty: false,
+      editVersion,
     });
   },
 
@@ -265,23 +311,42 @@ export const useApp = create<AppStore>((set, get) => ({
     })),
 
   toggleEdge: (id, on) => {
-    const { selected } = get();
-    if (!selected || id < 0 || id >= selected.length) return;
+    const { selected, editVersion, preview, documentLost } = get();
+    if (!selected || documentLost || id < 0 || id >= selected.length) return;
     const next = selected.slice();
     next[id] = on === undefined ? (next[id] ? 0 : 1) : on ? 1 : 0;
-    set({ selected: next });
+    if (next[id] === selected[id]) return;
+    set({ selected: next, dirty: true, editVersion: editVersion + 1, preview: stalePreview(preview) });
   },
 
-  setSelection: (mask) => set({ selected: mask }),
+  setSelection: (mask) =>
+    set((s) => {
+      if (s.documentLost) return {};
+      return {
+        selected: mask,
+        dirty: true,
+        editVersion: s.editVersion + 1,
+        preview: stalePreview(s.preview),
+      };
+    }),
 
   toggleEdges: (ids, on) => {
-    const { selected } = get();
-    if (!selected) return;
+    const { selected, editVersion, preview, documentLost } = get();
+    if (!selected || documentLost) return;
     const next = selected.slice();
+    let changed = false;
     for (const id of ids) {
-      if (id >= 0 && id < next.length) next[id] = on ? 1 : 0;
+      if (id >= 0 && id < next.length) {
+        const value = on ? 1 : 0;
+        if (next[id] !== value) {
+          next[id] = value;
+          changed = true;
+        }
+      }
     }
-    set({ selected: next });
+    if (changed) {
+      set({ selected: next, dirty: true, editVersion: editVersion + 1, preview: stalePreview(preview) });
+    }
   },
 
   selectCandidates: (on) => {
@@ -314,18 +379,58 @@ export const useApp = create<AppStore>((set, get) => ({
     if (selected) commitSelection(new Uint8Array(selected.length));
   },
 
-  setParams: (patch) => set((s) => ({ params: { ...s.params, ...patch } })),
+  setParams: (patch) =>
+    set((s) => {
+      const params = { ...s.params, ...patch };
+      // Smoothing changes only the shading of the same result, so it is not an
+      // edit to the document; the four kernel inputs are.
+      const edited =
+        params.width !== s.params.width ||
+        params.segments !== s.params.segments ||
+        params.profile !== s.params.profile ||
+        params.clampOverlap !== s.params.clampOverlap;
+      if (s.documentLost && edited) return {};
+      return {
+        params,
+        dirty: s.dirty || edited,
+        editVersion: edited ? s.editVersion + 1 : s.editVersion,
+        preview: edited ? stalePreview(s.preview) : s.preview,
+      };
+    }),
   setPreview: (preview) => set({ preview }),
   setShowPreview: (showPreview) => set({ showPreview }),
   setShowWireframe: (showWireframe) => set({ showWireframe }),
   setError: (error) => set({ error }),
+  setDocumentLost: () =>
+    set({
+      documentLost: true,
+      // The edits can never be written now; a save prompt would be a lie.
+      dirty: false,
+      error: 'The geometry worker stopped responding and the file could not be restored. Open it again.',
+    }),
   setBeveling: (on) =>
     set((state) => {
       if (on) return state.phase === 'importing' ? state : { phase: 'beveling' };
       return state.phase === 'beveling' ? { phase: 'ready' } : state;
     }),
   setProgress: (progress) => set({ progress }),
-  reset: () =>
+  markSaved: (at) =>
+    set((s) => (at === undefined || at === s.editVersion ? { dirty: false } : {})),
+  resetParams: () =>
+    set((s) => {
+      if (s.documentLost) return {};
+      const params = { ...DEFAULT_BEVEL, smoothing: s.params.smoothing };
+      const edited =
+        params.width !== s.params.width ||
+        params.segments !== s.params.segments ||
+        params.profile !== s.params.profile ||
+        params.clampOverlap !== s.params.clampOverlap;
+      return edited
+        ? { params, dirty: true, editVersion: s.editVersion + 1, preview: stalePreview(s.preview) }
+        : {};
+    }),
+  reset: () => {
+    const editVersion = get().editVersion + 1;
     set({
       phase: 'idle',
       fileName: null,
@@ -346,7 +451,11 @@ export const useApp = create<AppStore>((set, get) => ({
       notice: null,
       progress: null,
       error: null,
-    }),
+      documentLost: false,
+      dirty: false,
+      editVersion,
+    });
+  },
 }));
 
 /**

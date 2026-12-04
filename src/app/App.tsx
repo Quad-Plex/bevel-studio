@@ -23,9 +23,24 @@ export function App() {
   useShortcuts();
 
   const fileName = useApp((state) => state.fileName);
+  const dirty = useApp((state) => state.dirty);
+
   useEffect(() => {
-    document.title = fileName ? `${fileName} · Bevel Studio` : 'Bevel Studio';
-  }, [fileName]);
+    const title = fileName ? `${fileName} · Bevel Studio` : 'Bevel Studio';
+    document.title = dirty ? `• ${title}` : title;
+  }, [fileName, dirty]);
+
+  // Edits that never reached an STL are worth a browser warning before the tab
+  // (or desktop window) goes away.
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [dirty]);
 
   const dev = new URLSearchParams(location.search).has('gallery');
 

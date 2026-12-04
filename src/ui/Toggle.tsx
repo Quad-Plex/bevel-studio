@@ -5,15 +5,16 @@ export type ToggleProps = {
   checked: boolean;
   onChange: (v: boolean) => void;
   description?: string;
+  disabled?: boolean;
 };
 
-export function Toggle({ label, checked, onChange, description }: ToggleProps) {
+export function Toggle({ label, checked, onChange, description, disabled = false }: ToggleProps) {
   const id = useId();
   const labelId = `${id}-label`;
   const descriptionId = `${id}-description`;
 
   return (
-    <div className="bs-toggle">
+    <div className={`bs-toggle${disabled ? ' is-disabled' : ''}`}>
       <span className="bs-toggle__text">
         <label className="bs-toggle__label" htmlFor={id} id={labelId}>
           {label}
@@ -33,6 +34,7 @@ export function Toggle({ label, checked, onChange, description }: ToggleProps) {
         aria-checked={checked}
         aria-labelledby={labelId}
         aria-describedby={description ? descriptionId : undefined}
+        disabled={disabled}
         onClick={() => onChange(!checked)}
       >
         <span className="bs-switch__thumb" aria-hidden="true" />

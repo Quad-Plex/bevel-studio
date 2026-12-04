@@ -65,9 +65,9 @@ profile and Auto-limit), so exporting what the preview just showed writes that v
 mesh instead of running the kernel again (a second run of a heavy bevel can come
 out different, since the kernel's narrower retries are given a time budget).
 
-Export is gated in the worker, not only in the UI: a result that is not watertight
-or whose triangles cross is refused there (`exportGate.ts`), whatever the main
-thread believed about the preview it was showing. A result above
+Export is gated in the worker, not only in the UI: a result that is not watertight,
+has a zero-area triangle, or whose triangles cross is refused there (`exportGate.ts`),
+whatever the main thread believed about the preview it was showing. A result above
 `CHECK_MAX_TRIANGLES` (20 000) is not counted for crossings while it is edited
 (`crossingsChecked` is false, and the Checks section says so); the worker counts
 them before it writes, with a grid broad phase that costs about what the
@@ -252,7 +252,7 @@ either is given up (`lost`), not retried.
    the ones being narrowed).
 
 `npm run stress` (`tools/stress.ts`) runs random selections, widths, segments
-and profiles over ~35 shapes and the hook and reports every result that is not
+and profiles over 38 shapes and the hook and reports every result that is not
 watertight, crosses itself or has inverted faces, with the case to replay.
 `npm run hostile` (`tools/hostile.ts`) is the other half: shapes the stress set
 does not have (hairpin slots, combs, fine tessellation, thin walls, knife edges,
@@ -273,7 +273,7 @@ the app uses and compares the result with a model that was made by hand in Blend
 |---|---|---|---|
 | source (after repair) | 126 | 12 871.35 | 47.88 × 62.15 × 35.00 |
 | hand-made reference | 654 | 12 788.47 | 47.88 × 61.87 × 35.00 |
-| **all convex edges** | 1 382 | **12 828.21** (+0.31 %) | **47.88 × 61.92 × 35.00** |
+| **all convex edges** | 1 378 | **12 828.21** (+0.31 %) | **47.88 × 61.92 × 35.00** |
 
 At a 0.5 mm width every edge keeps the full width; the tool lands within 0.4 % of
 the hand-made reference volume and 0.1 mm on the bounding box. The command asserts
@@ -295,7 +295,9 @@ self-intersections, and fails when the shape drifts.
   against a BVH of the source mesh. The work that grows with the model and used
   to stop the page (that BVH, and the smooth-by-angle normals of every mesh
   shown, per preview) is done by the viewport's own worker (`meshWorker.ts`) above
-  20 000 triangles; until a large part's BVH arrives the brush shows nothing.
+  20 000 triangles; while a large part's BVH is still being built the brush shows
+  nothing. Above 300 000 triangles the viewport skips creased normals and shades
+  flat, since the facets are smaller than a pixel.
 
 ## Module map
 

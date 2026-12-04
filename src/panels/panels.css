@@ -66,6 +66,19 @@
   width: 150px;
 }
 
+/* The "Release to load" pill clears the floating toolbar (top 14px, ~42px
+   tall) so a window-wide drop never hides the cue under the tools. */
+.vp .vp-drop-pill {
+  top: 64px;
+}
+
+/* The welcome card's help link starts its own line below the sample link. */
+.vp-link.vp-link--help {
+  display: block;
+  margin-right: auto;
+  margin-left: auto;
+}
+
 /* ---------------------------------------------------------------- inspector */
 
 .inspector {
@@ -167,6 +180,32 @@
 .section-meta {
   font-size: var(--text-xs);
   color: var(--fg-muted);
+}
+
+.section-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.section-reset {
+  padding: 2px 5px;
+  border-radius: var(--radius-xs);
+  font-size: var(--text-xs);
+  color: var(--fg-muted);
+  transition:
+    color var(--dur-fast) var(--ease),
+    background-color var(--dur-fast) var(--ease);
+}
+
+.section-reset:hover:not(:disabled) {
+  color: var(--fg);
+  background: var(--neutral-soft);
+}
+
+.section-reset:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .section-body {
@@ -319,6 +358,18 @@
 
 .mesh-status.is-bad {
   color: var(--warning);
+}
+
+.mesh-status.is-pending {
+  color: var(--fg-muted);
+}
+
+/* Loading card: the slot is reserved while importing so the card does not jump
+   when the worker reports its first stage. */
+.vp-progress {
+  min-height: 29px;
+  margin-top: 12px;
+  text-align: left;
 }
 
 /* ------------------------------------------------------------------- notes */

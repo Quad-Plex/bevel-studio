@@ -144,8 +144,35 @@ describe('STL parser', () => {
     expect(parsed.triangles).toBe(3);
   });
 
+  it('reads a binary file whose header mentions a vertex, with trailing bytes', () => {
+    // The header is free text and may contain an ASCII keyword. The declared facet
+    // count still fits, so the size decides before anything is sniffed as text.
+    const parsed = parseStl(binaryStl('solid Vertex exported by CAD', 3, 24));
+    expect(parsed.format).toBe('binary');
+    expect(parsed.triangles).toBe(3);
+  });
+
+  it('finds the first facet behind a preamble longer than 2 KB', () => {
+    const facet =
+      ' facet normal 0 0 1\n  outer loop\n   vertex 0 0 0\n   vertex 1 0 0\n   vertex 0 1 0\n  endloop\n endfacet\n';
+    const text =
+      'solid long-preamble\n' +
+      '# a comment line that carries no geometry\n'.repeat(80) +
+      facet +
+      'endsolid long-preamble\n';
+    expect(text.indexOf('facet')).toBeGreaterThan(2048);
+    const bytes = new TextEncoder().encode(text);
+    const parsed = parseStl(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+    expect(parsed.format).toBe('ascii');
+    expect(parsed.triangles).toBe(1);
+  });
+
   it('says a binary file with a "solid" header is truncated rather than empty', () => {
     expect(() => parseStl(binaryStl('solid part-1', 3, 0, 9))).toThrow(/truncated/);
+  });
+
+  it('reports truncation, not an empty text file, when the header also mentions a vertex', () => {
+    expect(() => parseStl(binaryStl('solid Vertex exported by CAD', 3, 0, 9))).toThrow(/truncated/);
   });
 
   it('still reads ASCII, including behind a byte-order mark and blank lines', () => {

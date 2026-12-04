@@ -1670,7 +1670,7 @@ function bevelOnce(
     warnings.push({
       code: 'bevel.crossingsDeferred',
       severity: 'info',
-      message: `The result has ${triangleCount.toLocaleString('en-US')} triangles: it is checked for crossing triangles when you export, not while you edit.`,
+      message: `The result has ${triangleCount} triangles: it is checked for crossing triangles when you export, not while you edit.`,
     });
   }
   if (facingInside > 0) {
@@ -2085,6 +2085,10 @@ function emptyResult(
     volumeBefore: cached.baseVolume,
     volumeAfter: cached.baseVolume,
     manifold: cached.baseStatus === 'NoError',
+    // No bevel ran, so this is the source mesh: its self-intersections have not
+    // been counted. The worker counts them before an export of this result.
+    selfIntersections: 0,
+    crossingsChecked: false,
   };
 }
 

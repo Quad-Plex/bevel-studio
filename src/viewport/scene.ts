@@ -405,17 +405,6 @@ export class SceneController {
   }
 
   /**
-   * World-space point under the cursor on the model, or null. Used by edge
-   * selection to anchor a pick in 3D instead of in screen space.
-   */
-  pickSurface(clientX: number, clientY: number): Vector3 | null {
-    if (!this.meshView.object.visible) return null;
-    this.screenToRay(clientX, clientY, this.raycaster.ray);
-    const hits = this.raycaster.intersectObject(this.meshView.object, false);
-    return hits.length > 0 ? hits[0].point.clone() : null;
-  }
-
-  /**
    * Cheap "is the pointer over the model" test using the world-space bounding
    * box. Good enough to distinguish double-click-empty from double-click-model;
    * use `screenToRay` for real picking.

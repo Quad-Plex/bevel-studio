@@ -19,7 +19,7 @@ export function Notice() {
   if (!notice) return null;
 
   return (
-    <div key={notice.id} className="vp-toast vp-toast--ok" role="status">
+    <div key={notice.id} className="vp-toast vp-toast--ok vp-toast--notice" role="status">
       <span className="vp-toast-icon" aria-hidden="true">
         <CheckIcon size={14} />
       </span>

@@ -219,7 +219,7 @@ class CrossingCheck {
   private readonly enabled: boolean;
 
   constructor(
-    private readonly mesh: MeshData,
+    mesh: MeshData,
     loops: number,
   ) {
     const triangles = mesh.indices.length / 3;

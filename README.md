@@ -35,7 +35,7 @@ or fighting a modifier stack in a mesh editor. Bevel Studio does this one job:
 open the file, paint the edges you want rounded, and get a watertight STL back in
 the same millimetres and the same origin.
 
-There is no upload, no account and no network access. It runs as a portable
+There is no upload, no account and no external service. It runs as a portable
 desktop app, or in the browser.
 
 ## Using it
@@ -43,17 +43,18 @@ desktop app, or in the browser.
 1. **Open a model.** Drop an STL into the window, press <kbd>Ctrl</kbd>+<kbd>O</kbd>,
    or try the sample hook. Binary and ASCII files both work. Small damage (flipped
    or duplicate faces, tiny holes, T-junctions, corners that do not quite meet) is
-   repaired on the way in and listed afterwards; shells that overlap or touch are merged
-   into one solid, and a hollow part keeps its cavity.
-2. **Pick the edges.** The outside edges worth rounding are selected for you. A
-   brush adds more: click or drag to add, right-click to remove. Hold
-   <kbd>Space</kbd> to rotate the view without leaving the brush.
+   repaired on the way in and listed afterwards; shells that overlap or touch
+   are unioned on import, and a hollow part keeps its cavity.
+2. **Pick the edges.** Once the repaired mesh is closed, the outside edges worth
+   rounding are selected for you. A brush adds more: click or drag to add,
+   right-click to remove. Hold <kbd>Space</kbd> to rotate the view without
+   leaving the brush.
 3. **Set the bevel.** Width, segments and profile update the preview as you drag.
    <kbd>C</kbd> flips between the original and the result.
 4. **Check and export.** The inspector tells you whether the result is watertight,
-   how much volume changed, and which edges had to be narrowed or skipped. Export
-   with <kbd>Ctrl</kbd>+<kbd>S</kbd>. A result that is not watertight, or whose
-   triangles cross, will not be written.
+   how much volume changed, and how many edges had to be narrowed or skipped. Export
+   with <kbd>Ctrl</kbd>+<kbd>S</kbd>. A result that is not watertight, has a
+   zero-area triangle, or whose triangles cross will not be written.
 
 Outside edges are rounded and inside edges get a fillet. A chain of edges becomes
 one smooth sweep, including around curves cut into many small facets, and corners
@@ -69,7 +70,7 @@ bevel never grows wider than the wall or gap next to it (*Auto-limit width*).
 | Add / remove edges | Click or drag / right-click, drag, or `Alt` + click |
 | Brush size | `[` and `]` |
 | Select / deselect all detected outside edges | `A` / `Shift` + `A` |
-| Undo / redo the selection | `Ctrl` + `Z` / `Ctrl` + `Shift` + `Z` |
+| Undo / redo the selection | `Ctrl` + `Z` / `Ctrl` + `Shift` + `Z` (or `Ctrl` + `Y`) |
 | Orbit | Hold `Space` and drag, or the Orbit tool (`R`); `S` goes back to the brush |
 | Pan / zoom | Middle-drag / wheel, towards the cursor |
 | Fit the model | `F`, or double-click empty space |
@@ -92,7 +93,8 @@ There is no installer; each build is a single file.
 - **Linux:** make the `.AppImage` executable and run it. Where FUSE is not
   available, start it with `--appimage-extract-and-run`.
 
-Exporting opens your system's Save dialog.
+Exporting opens your system's Save dialog in the desktop build; the browser build
+uses the browser's download.
 
 ### Run it in the browser
 
@@ -116,6 +118,8 @@ which has to be served from the root of its origin.
 - A result of more than 20 000 triangles is not checked for crossing triangles
   while you edit; that check runs when you export.
 - Undo covers the edge selection, not the bevel settings.
+- The browser tab warns before closing with a changed edge selection, and any
+  build warns before opening another file over one.
 
 ## For developers
 

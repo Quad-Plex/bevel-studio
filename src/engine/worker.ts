@@ -63,21 +63,23 @@ async function handle(request: WorkerRequest): Promise<void> {
 }
 
 async function importMesh(request: Extract<WorkerRequest, { type: 'import' }>): Promise<void> {
-  progress('Reading triangles', 0.05);
+  progress('Reading triangles', 0.05, request.id);
   const parsed = parseStl(request.buffer);
-  progress('Repairing mesh and building edges', 0.3);
+  progress('Repairing mesh and building edges', 0.3, request.id);
 
   let analyzed = analyzeParsedStl(parsed, request.name);
   // Several shells may share space (an assembly exported without a union): that is one
   // solid, and a bevel of its outline needs it as one. Shells that are apart stay as they are.
   if (analyzed.meta.watertight && analyzed.meta.shells > 1) {
     // best effort: a kernel that cannot start leaves the shells as they are (the preview will say so)
-    const merged = await ensureKernel().then(
+    const merged = await ensureKernel(request.id, 0.3).then(
       () => mergeShells(analyzed.mesh),
       () => null,
     );
     if (merged) {
+      const before = analyzed.meta.shells;
       const again = analyzeMesh(merged.mesh, request.name);
+      const after = again.meta.shells;
       analyzed = {
         ...again,
         repairs: [...analyzed.repairs, ...again.repairs],
@@ -85,7 +87,7 @@ async function importMesh(request: Extract<WorkerRequest, { type: 'import' }>): 
           {
             code: 'shellsMerged',
             severity: 'info',
-            message: `${merged.merged + 1} overlapping or touching shells were merged into one solid.`,
+            message: `Merged ${before} overlapping or touching shell${before === 1 ? '' : 's'} into ${after === 1 ? 'one solid' : `${after} solids`}.`,
           },
           ...again.warnings,
         ],
@@ -105,7 +107,7 @@ async function importMesh(request: Extract<WorkerRequest, { type: 'import' }>): 
   const positions = mesh.positions.slice();
   const indices = mesh.indices.slice();
 
-  progress('Ready', 1);
+  progress('Ready', 1, request.id);
   post(
     {
       id: request.id,
@@ -127,13 +129,13 @@ async function preview(request: Extract<WorkerRequest, { type: 'preview' }>): Pr
     return;
   }
 
-  await ensureKernel();
+  await ensureKernel(request.id);
   if (request.epoch !== docEpoch) {
     post({ id: request.id, type: 'error', code: 'superseded', message: 'Document changed' });
     return;
   }
 
-  progress('Building bevel', 0.4);
+  progress('Building bevel', 0.4, request.id);
   const result = bevel(source, request);
 
   const { mesh, bevelFaces, ...payload } = result;
@@ -141,7 +143,7 @@ async function preview(request: Extract<WorkerRequest, { type: 'preview' }>): Pr
   const indices = mesh.indices.slice();
   const faces = bevelFaces ? bevelFaces.slice() : new Uint8Array(0);
 
-  progress('Ready', 1);
+  progress('Ready', 1, request.id);
   post(
     {
       id: request.id,
@@ -162,29 +164,35 @@ async function exportStl(request: Extract<WorkerRequest, { type: 'export' }>): P
     return;
   }
 
-  await ensureKernel();
+  await ensureKernel(request.id);
   if (request.epoch !== docEpoch) {
     post({ id: request.id, type: 'error', code: 'superseded', message: 'Document changed' });
     return;
   }
 
-  progress('Applying bevel', 0.3);
+  progress('Applying bevel', 0.3, request.id);
   const result = bevel(source, request);
   // A result too large to be checked for crossing triangles while it was edited
   // is checked now, before anything is written (the answer is kept with it).
   if (result.manifold && result.meta.watertight && !result.crossingsChecked) {
-    progress('Checking for crossing triangles', 0.6);
+    progress('Checking for crossing triangles', 0.6, request.id);
     result.selfIntersections = countSelfIntersections(result.mesh);
     result.crossingsChecked = true;
   }
   // The last word on the export gate: the main thread checks the preview it has,
-  // which may be a step behind the parameters this job carries.
-  const blocked = exportBlocker(result.manifold && result.meta.watertight, result.selfIntersections ?? 0);
+  // which may be a step behind the parameters this job carries. A zero-area
+  // triangle is refused here too: above the kernel's cleanup limit it is the only
+  // place the result is checked for one.
+  const blocked = exportBlocker(
+    result.manifold && result.meta.watertight,
+    result.selfIntersections ?? 0,
+    result.meta.degenerateTriangles ?? 0,
+  );
   if (blocked) {
     post({ id: request.id, type: 'error', message: blocked });
     return;
   }
-  progress('Writing STL', 0.85);
+  progress('Writing STL', 0.85, request.id);
 
   const bytes = meshToStl(result.mesh);
   post({ id: request.id, type: 'exported', bytes, name: `${sourceName}-beveled.stl` }, [bytes]);
@@ -202,9 +210,9 @@ function bevel(
   return result;
 }
 
-function ensureKernel(): Promise<void> {
+function ensureKernel(requestId: number, floor = 0): Promise<void> {
   if (!kernelReady) {
-    progress('Loading geometry kernel', 0.15);
+    progress('Loading geometry kernel', Math.max(0.15, floor), requestId);
     // A failed init must not poison the session: clear the cache so the next
     // request retries instead of returning the same rejected promise.
     kernelReady = initKernel().catch((reason: unknown) => {
@@ -215,8 +223,8 @@ function ensureKernel(): Promise<void> {
   return kernelReady;
 }
 
-function progress(stage: string, value: number): void {
-  post({ type: 'progress', stage, value, epoch: docEpoch, id: 0 });
+function progress(stage: string, value: number, requestId: number): void {
+  post({ type: 'progress', stage, value, epoch: docEpoch, id: requestId });
 }
 
 function post(message: WorkerResponse, transfer: Transferable[] = []): void {

@@ -15,14 +15,23 @@ export async function exportModel(): Promise<void> {
   const state = useApp.getState();
   const { edges, selected, params, preview, meta, phase, exporting } = state;
   if (!edges || !selected || phase === 'importing' || exporting) return;
+  // The worker lost the open file; writing the stale mesh would be a lie.
+  if (state.documentLost) return;
 
   const ids: number[] = [];
   for (let i = 0; i < selected.length; i++) if (selected[i]) ids.push(i);
   if (ids.length === 0) return;
 
-  // A quick refusal from the result on screen; the worker applies the same gate to
-  // the result it is about to write, which is the one that counts.
-  const blocked = exportBlocker((preview?.meta ?? meta)?.watertight ?? true, preview?.selfIntersections ?? 0);
+  const previewFresh = preview !== null && !preview.stale;
+  const resultMeta = previewFresh && preview ? preview.meta : meta;
+  // A quick refusal from a result that matches the current parameters; a stale
+  // preview is ignored, and the worker applies the same gate to the result it is
+  // about to write, which is the one that counts.
+  const blocked = exportBlocker(
+    resultMeta?.watertight ?? true,
+    previewFresh && preview ? preview.selfIntersections : 0,
+    resultMeta?.degenerateTriangles ?? 0,
+  );
   if (blocked) {
     state.setError(blocked);
     return;
@@ -30,15 +39,23 @@ export async function exportModel(): Promise<void> {
 
   state.setExporting(true);
   state.setError(null);
+  // An edit made while the dialog or the write is in flight must not be marked
+  // saved with the file that was written before it.
+  const editVersion = state.editVersion;
+  // The progress slot is shared with imports and previews; drop their last
+  // stage so the footer starts with this job.
+  state.setProgress(null);
   try {
     const { bytes, name } = await getEngine().exportStl(Uint32Array.from(ids), params);
     const saved = await saveFile(bytes, name);
-    if (saved.kind === 'cancelled') {
-      useApp.getState().setNotice('Export cancelled');
-      return;
-    }
+    // A cancelled dialog is not a failed export and not a save: no notice, and
+    // the document stays dirty.
+    if (saved.kind === 'cancelled') return;
 
-    const triangles = preview?.meta.triangles;
+    // Only a file that reached its destination ends the unsaved state.
+    useApp.getState().markSaved(editVersion);
+
+    const triangles = previewFresh && preview ? preview.meta.triangles : undefined;
     useApp
       .getState()
       .setNotice(
@@ -50,6 +67,9 @@ export async function exportModel(): Promise<void> {
       .getState()
       .setError(error instanceof Error ? `Export failed: ${error.message}` : 'Export failed.');
   } finally {
+    // Clear only this job's stage; an import that started meanwhile owns the slot.
+    const progress = useApp.getState().progress;
+    if (!progress || progress.job === 'export') useApp.getState().setProgress(null);
     useApp.getState().setExporting(false);
   }
 }
