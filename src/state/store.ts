@@ -18,6 +18,9 @@ export type Phase = 'idle' | 'importing' | 'ready' | 'beveling' | 'error';
 /** Which feature edges the selection brush and bulk selection act on. */
 export type EdgeKind = 'all' | 'outside' | 'inside';
 
+/** How the select tool picks edges: the brush under the cursor, or the whole edge loop. */
+export type SelectionMode = 'brush' | 'loop';
+
 export interface BrushSettings {
   /** brush radius in CSS pixels */
   radius: number;
@@ -51,7 +54,7 @@ export interface PreviewState {
   clampedEdges: number;
   stale: boolean;
   warnings: MeshWarning[];
-  /** Crossings reported by the kernel; export is refused while this is > 0. */
+  /** Crossings the bevel introduced; export is refused while this is > 0. */
   selfIntersections: number;
   /** 0/1 per triangle; 1 marks a face created by the bevel cut. */
   bevelFaces: Uint8Array;
@@ -76,7 +79,11 @@ export interface AppStore {
   preview: PreviewState | null;
   showPreview: boolean;
   showWireframe: boolean;
+  /** View-only: draw occluded portions of highlighted selection edges as dotted lines. */
+  showOccludedEdges: boolean;
   brush: BrushSettings;
+  /** View-only: pick edges under the brush or the whole edge loop. */
+  selectionMode: SelectionMode;
   /** Stage of the running job; `job` keeps one job's progress out of another's UI. */
   progress: { stage: string; value: number; job: ProgressKind } | null;
   error: string | null;
@@ -134,11 +141,15 @@ export interface AppStore {
   /** Select or clear every sharp (≥ 20°) edge of one kind. */
   selectSharp(kind: EdgeKind, on: boolean): void;
   setBrush(patch: Partial<BrushSettings>): void;
+  /** Switch between brush and loop selection; view-only, never marks the document dirty. */
+  setSelectionMode(mode: SelectionMode): void;
   clearSelection(): void;
   setParams(patch: Partial<BevelParams>): void;
   setPreview(preview: PreviewState | null): void;
   setShowPreview(on: boolean): void;
   setShowWireframe(on: boolean): void;
+  /** Show/hide the dotted occluded pass; view-only, never marks the document dirty. */
+  setShowOccludedEdges(on: boolean): void;
   setError(message: string | null): void;
   /** The open document is gone with its worker and must be imported again. */
   setDocumentLost(): void;
@@ -194,7 +205,9 @@ export const useApp = create<AppStore>((set, get) => ({
   preview: null,
   showPreview: true,
   showWireframe: false,
+  showOccludedEdges: true,
   brush: { radius: 14, filter: 'all' },
+  selectionMode: 'brush',
   progress: null,
   error: null,
   documentLost: false,
@@ -374,6 +387,7 @@ export const useApp = create<AppStore>((set, get) => ({
       next.radius = Math.max(BRUSH_MIN, Math.min(BRUSH_MAX, Math.round(next.radius)));
       return { brush: next };
     }),
+  setSelectionMode: (selectionMode) => set({ selectionMode }),
   clearSelection: () => {
     const { selected } = get();
     if (selected) commitSelection(new Uint8Array(selected.length));
@@ -400,6 +414,7 @@ export const useApp = create<AppStore>((set, get) => ({
   setPreview: (preview) => set({ preview }),
   setShowPreview: (showPreview) => set({ showPreview }),
   setShowWireframe: (showWireframe) => set({ showWireframe }),
+  setShowOccludedEdges: (showOccludedEdges) => set({ showOccludedEdges }),
   setError: (error) => set({ error }),
   setDocumentLost: () =>
     set({
@@ -443,6 +458,8 @@ export const useApp = create<AppStore>((set, get) => ({
       selected: null,
       preview: null,
       showWireframe: false,
+      showOccludedEdges: true,
+      selectionMode: 'brush',
       history: [],
       future: [],
       tool: 'select',

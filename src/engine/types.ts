@@ -130,7 +130,7 @@ export interface BevelResult {
   clampedEdges: number;
   warnings: MeshWarning[];
   timings: { buildMs: number; booleanMs: number; totalMs: number };
-  /** Triangle pairs passing through each other; 0 is the only safe value. */
+  /** Triangle pairs the bevel introduced; crossings already in the source are excluded. */
   selfIntersections?: number;
   /**
    * One byte per result triangle: 1 when the triangle was created by a bevel

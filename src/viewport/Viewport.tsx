@@ -41,6 +41,7 @@ export function Viewport() {
   const previewBevelFaces = useApp((state) => state.preview?.bevelFaces ?? null);
   const showPreview = useApp((state) => state.showPreview);
   const showWireframe = useApp((state) => state.showWireframe);
+  const showOccludedEdges = useApp((state) => state.showOccludedEdges);
   const meta = useApp((state) => state.meta);
   const edges = useApp((state) => state.edges);
   const selected = useApp((state) => state.selected);
@@ -83,6 +84,7 @@ export function Viewport() {
     fittedMesh.current = null;
     setActiveViewport(controller);
     controller.setWireframe(useApp.getState().showWireframe);
+    controller.setShowOccludedEdges(useApp.getState().showOccludedEdges);
 
     return () => {
       controllerRef.current = null;
@@ -162,6 +164,10 @@ export function Viewport() {
   useEffect(() => {
     controllerRef.current?.setWireframe(showWireframe);
   }, [showWireframe]);
+
+  useEffect(() => {
+    controllerRef.current?.setShowOccludedEdges(showOccludedEdges);
+  }, [showOccludedEdges]);
 
   // The overlay stays visible while previewing: the selection lives on the base
   // mesh, and hiding it would make the marked edges impossible to refine.

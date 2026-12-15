@@ -11,10 +11,11 @@ through React.
 |---|---|
 | `scene.ts` | `SceneController`: renderer, Z-up camera, orbit controls, studio rig and contact gradient, render-on-demand, framing |
 | `meshView.ts` | `MeshView`: zero-copy `BufferGeometry`, 30° creased normals, bevel-band tint, wireframe overlay |
-| `edgeView.ts` | `EdgeView`: thin all-edge layer + capped fat selected-edge layer |
+| `edgeView.ts` | `EdgeView`: thin all-edge layer + capped fat selected-edge layer, with solid visible and dotted occluded passes for every highlighted layer |
 | `import.ts` | `useStlImport`: file picker, drop handling, hands the bytes to the geometry worker, loading yield, errors |
-| `useEdgeSelection.ts` | Brush selection: hover ring, add / remove strokes, `[` `]`, `A`, undo and redo. Owns the pointer only while the select tool is active and Space is not held |
+| `useEdgeSelection.ts` | Brush and loop selection: hover ring, add / remove strokes or loops, `[` `]`, `A`, undo and redo. Owns the pointer only while the select tool is active and Space is not held |
 | `brush.ts`, `surface.ts` | Which edges a ring covers (allocation-free, runs on every pointer move), BVH occlusion test and surface pick |
+| `loop.ts` | `LoopIndex`: vertex adjacency for the brushable feature edges and deterministic straightest-continuation loop walking; built once per table/filter, then O(loop length) per query |
 | `meshWorker.ts`, `meshWorkerCore.ts`, `meshClient.ts`, `meshWorkers.ts` | The viewport's own worker: builds a large part's BVH and the creased normals of every mesh above 20 000 triangles off the main thread; the client keeps only the newest request |
 | `creasedCore.ts`, `creasedNormals.ts` | The creased-normal arithmetic on plain arrays (shared with the worker), and its three.js wrapper |
 | `registry.ts` | `getActiveViewport()` — the live controller, or `null` |
@@ -60,6 +61,7 @@ class SceneController {
 
   setMesh(mesh: MeshData | null, bounds?: Bounds, flat?: boolean, bevelFaces?: Uint8Array | null, shading?: CreasedShading | null): void;
   setWireframe(on: boolean): void;
+  setShowOccludedEdges(on: boolean): void;
   setEdges(table: EdgeTable | null, selection: Uint8Array | null): void;
   setSelection(selection: Uint8Array | null): void;
   frame(bounds?: Bounds, durationMs?: number): void;
@@ -93,10 +95,38 @@ class SceneController {
   byte per edge id. Passing the same `EdgeTable` object again only refreshes the
   selection buffer — a click or paint stroke never rebuilds the base layer.
   `setSelection(mask)` is the same operation when the table has not changed.
-- **Fat-line cap:** up to 30 000 selected edges use `Line2` fat lines (2.2 px,
-  amber from `--selection`). Above that the overlay switches to thin amber
-  lines, so selecting a whole 1 M-triangle model stays interactive. This is a
-  visual downgrade, not an error.
+- **Fat-line cap:** up to 30 000 selected or hovered edges use `Line2` fat lines
+  (2.2 px, amber from `--selection`). Above that the layer switches to thin
+  lines (same colour for hover; amber for selection), so selecting or hovering
+  a whole 1 M-triangle model stays interactive and allocation stays bounded.
+  This is a visual downgrade, not an error.
+- **Occluded dotted pass:** selection and both hover layers share one geometry
+  between a solid depth-tested pass and a dashed hidden pass (`depthFunc:
+  GreaterDepth`, depth write off). `setShowOccludedEdges(on)` (shortcut `H`,
+  default on) toggles the hidden pass of every highlighted layer without
+  touching any buffer, so the current hover updates immediately. Dash length is
+  `HIDDEN_DASH_PX` / `HIDDEN_GAP_PX` CSS pixels via `dashScale` /
+  `scale = 1 / worldPerPixel`, updated on zoom and resize. The thin fallback
+  uses `LineDashedMaterial` with computed `lineDistance` and a tiny clip-space
+  depth bias (`THIN_HIDDEN_DEPTH_BIAS`, applied in `onBeforeCompile`) because
+  `GL_LINES` ignores `polygonOffset`. Hover updates compare cached ids (or a
+  caller revision) and skip buffer uploads when the visible set is unchanged;
+  only the mode-only highlight strength changes on `Alt`/paint.
+- **Selection modes:** `state.selectionMode` is `brush` (default) or `loop`
+  (`L`, Inspector Edges). Loop mode picks the nearest visible brushable edge
+  under the ring, builds a `LoopIndex` lazily once per `EdgeTable` + filter
+  (cached loop ids reuse it on hover), and highlights the whole loop split into
+  add/remove candidates like the brush. Closed rings are canonicalised to start
+  at their smallest edge id and take a deterministic cyclic direction, and open
+  chains are oriented so their smaller end edge id comes first, so moving across
+  facets of one ring or along one chain (whose edge orientations can differ)
+  keeps the same hover buffer and dash phase; queries reuse a scratch buffer and
+  the split is cached against loop identity, selection mask and mode. Click adds
+  the whole loop, right-click or `Alt`+click removes it, as one undo step;
+  dragging does not paint more loops. Hidden edges are part of the loop;
+  occlusion only affects rendering. A loop stops at endpoints, ambiguous
+  junctions, or an edge already visited, and never crosses convex/concave
+  signs.
 - **Hover feedback:** add your own object to `viewport.scene` and call
   `viewport.invalidate()`; the controller's render loop will include it.
 - `isPointerOverModel` is a bounding-box test for double-click-empty semantics,
@@ -140,18 +170,25 @@ dynamic shadow maps.
 
 ## Known limits
 
-- `toCreasedNormals` (`creasedNormals.ts`) is three's algorithm plus one rule: a
-  thin triangle (altitude under 0.1 mm) whose normal is over 60° from the
-  surface around its corner is the wall of a hairline step between two cutters'
-  surfaces, and takes that surface's normal instead of drawing a dark line (the
-  surface is that of the triangles at the corner that are not thin, or, beside a
-  long wall whose neighbours are all slivers, of the thin ones facing another way).
-  The kernel closes most such steps in the mesh itself (`stitch.ts`); this is for
-  the rest. It is
-  one-time but memory-hungry on a 1 M-triangle mesh (it de-indexes the geometry
-  and builds a hash of 3 M vertices). The result is cached until the displayed
-  mesh changes. Above `DENSE_TRIANGLES` (300 000 triangles) the viewport skips
-  creased normals entirely and shades flat in the shader, since the facets are
-  smaller than a pixel there.
+- `toCreasedNormals` (`creasedNormals.ts`, arithmetic in `creasedCore.ts`) is
+  three's algorithm plus one rule for the hairline steps the boolean leaves where
+  two cutters' surfaces meet. A thin triangle (altitude under 0.1 mm) whose
+  normal is over 60° from the reference surface at all three corners is treated
+  as a step wall and takes that surface's normal instead of drawing a dark line.
+  Each corner's reference is the area-weighted normal of the triangles at the
+  corner that are not thin (or, beside a long wall whose neighbours are all
+  slivers, of the thin ones facing another way), and the three references must
+  lie in one cone around their mean direction, each within the crease angle and
+  never outside a 30° half-angle (so a curved wall's references can fan out
+  along its length while a conflicting corner is still rejected). A densely
+  tessellated rim or sharp micro-feature, whose thin triangles meet perpendicular
+  or differently oriented faces, keeps ordinary smooth-by-angle shading
+  (including its own face normal at sharp rims). The kernel closes most such
+  steps in the mesh itself (`stitch.ts`); this is for the rest. It is one-time but
+  memory-hungry on a 1 M-triangle mesh (it de-indexes the geometry and builds a
+  hash of 3 M vertices). The result is cached until the displayed mesh changes.
+  Above `DENSE_TRIANGLES` (300 000 triangles) the viewport skips creased normals
+  entirely and shades flat in the shader, since the facets are smaller than a
+  pixel there.
 - Fat lines above 30 000 selected edges are replaced by thin amber lines.
 - The base edge layer is one draw call for every edge; it is static per table.

@@ -6,33 +6,40 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { Ray, Vector3 } from 'three';
+import type { EdgeTable } from '../engine/types';
 import { isTextEntry } from '../app/keyboard';
 import { useApp } from '../state/store';
 import { brushableEdges, edgesInBrush } from './brush';
 import type { HoverMode } from './edgeView';
+import { LoopIndex } from './loop';
 import { getActiveViewport, subscribeActiveViewport } from './registry';
 import { bvhWorker } from './meshWorkers';
 import { SurfaceIndex } from './surface';
 
 /**
- * Brush selection.
+ * Edge selection: brush mode and loop mode.
  *
- * A screen-space ring of `brush.radius` pixels follows the cursor. Every
- * feature edge (outside, inside or both, per `brush.filter`) whose projected
- * segment passes through the ring, and whose nearest point is not hidden
- * behind the part, is under the brush:
+ * A screen-space ring of `brush.radius` pixels follows the cursor. Brush mode
+ * affects every feature edge (outside, inside or both, per `brush.filter`)
+ * whose projected segment passes through the ring and whose nearest point is
+ * not hidden behind the part:
  *
  *   - hover highlights exactly those edges, in the colour of the action;
  *   - left click / drag adds them, right click / drag (or Alt) removes them;
- *     a drag sweeps the ring along the stroke so fast moves skip nothing;
- *   - `[` / `]` shrink and grow the ring.
+ *     a drag sweeps the ring along the stroke so fast moves skip nothing.
  *
- * The brush only owns the pointer while the select tool is active and Space is
- * not held; with the orbit tool (or Space) a drag anywhere rotates the camera.
- * In select mode a press that hits neither an edge nor the model also falls
- * through to the orbit controls. Occlusion is tested with a ray against a BVH
- * of the source mesh, so it stays exact on curved parts (no depth band) and
- * fast on large meshes.
+ * Loop mode picks the nearest visible feature edge under the ring and walks
+ * the whole edge loop through it (`loop.ts`): hover highlights the whole loop
+ * (hidden edges included; the viewport draws their occluded parts dotted), and
+ * a click adds or removes the entire loop as one undo step. Dragging does not
+ * paint further loops.
+ *
+ * `[` / `]` shrink and grow the ring in both modes. The brush only owns the
+ * pointer while the select tool is active and Space is not held; with the
+ * orbit tool (or Space) a drag anywhere rotates the camera. A press that hits
+ * no pickable edge also falls through to the orbit controls. Occlusion for the
+ * pick is tested with a ray against a BVH of the source mesh, so it stays exact
+ * on curved parts (no depth band) and fast on large meshes.
  */
 export function useEdgeSelection(
   stageRef: React.RefObject<HTMLDivElement | null>,
@@ -42,6 +49,29 @@ export function useEdgeSelection(
   const surface = useRef(surfaceIndex);
   const brushable = useRef<Uint32Array>(new Uint32Array(0));
   const hits = useRef<number[]>([]);
+  const loopPick = useRef<number[]>([]);
+  const loopIndex = useRef<LoopIndex | null>(null);
+  const loopTable = useRef<EdgeTable | null>(null);
+  const loopSource = useRef<Uint32Array | null>(null);
+  const loopScratch = useRef<number[]>([]);
+  const loopCache = useRef<{ index: LoopIndex | null; start: number; ids: number[] }>({
+    index: null,
+    start: -1,
+    ids: [],
+  });
+  const loopSplit = useRef<{
+    loop: readonly number[] | null;
+    selection: Uint8Array | null;
+    mode: HoverMode | null;
+    groups: { add: number[]; remove: number[] };
+    revision: number;
+  }>({
+    loop: null,
+    selection: null,
+    mode: null,
+    groups: { add: [], remove: [] },
+    revision: 0,
+  });
   const pointer = useRef<{ x: number; y: number; alt: boolean; over: boolean }>({
     x: 0,
     y: 0,
@@ -54,12 +84,14 @@ export function useEdgeSelection(
     pointerId: number;
     lastX: number;
     lastY: number;
+    loop: boolean;
   } | null>(null);
 
   const edges = useApp((state) => state.edges);
   const mesh = useApp((state) => state.mesh);
   const filter = useApp((state) => state.brush.filter);
   const radius = useApp((state) => state.brush.radius);
+  const selectionMode = useApp((state) => state.selectionMode);
   const brushing = useApp((state) => state.tool === 'select' && !state.navHeld);
   const documentLost = useApp((state) => state.documentLost);
 
@@ -73,6 +105,17 @@ export function useEdgeSelection(
 
   useEffect(() => {
     brushable.current = edges ? brushableEdges(edges, filter) : new Uint32Array(0);
+    // Drop the old adjacency and loop cache; the next hover/click in loop mode
+    // builds the new index once (and never scans the table per pointer move).
+    loopIndex.current = null;
+    loopTable.current = null;
+    loopSource.current = null;
+    loopCache.current = { index: null, start: -1, ids: [] };
+    loopSplit.current.loop = null;
+    loopSplit.current.selection = null;
+    loopSplit.current.mode = null;
+    loopSplit.current.groups.add.length = 0;
+    loopSplit.current.groups.remove.length = 0;
     scheduleHover();
     // scheduleHover only reads refs
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -85,7 +128,7 @@ export function useEdgeSelection(
   useEffect(() => {
     scheduleHover();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [radius, selected, brushing]);
+  }, [radius, selected, brushing, selectionMode]);
 
   // Hover follows camera moves too (wheel zoom, orbit with the keyboard). The
   // viewport can be replaced (StrictMode remounts it), so follow the registry.
@@ -251,9 +294,55 @@ export function useEdgeSelection(
     ring.style.height = `${2 * r}px`;
     ring.style.transform = `translate(${pointer.current.x - r}px, ${pointer.current.y - r}px)`;
     ring.dataset.mode = currentMode();
+    ring.dataset.selection = useApp.getState().selectionMode;
     ring.classList.toggle('is-visible', visible);
     ring.classList.toggle('is-active', active);
     ring.classList.toggle('has-hits', count > 0);
+  }
+
+  function sameIds(a: readonly number[], b: readonly number[]): boolean {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  /** Loop through `start`, cached against the current adjacency index. */
+  function loopFor(start: number): number[] {
+    const table = useApp.getState().edges;
+    const allowed = brushable.current;
+    if (!table || allowed.length === 0) return [];
+    let index = loopIndex.current;
+    if (!index || loopTable.current !== table || loopSource.current !== allowed) {
+      index = new LoopIndex(table, allowed);
+      loopIndex.current = index;
+      loopTable.current = table;
+      loopSource.current = allowed;
+      loopCache.current = { index: null, start: -1, ids: [] };
+    }
+    const cache = loopCache.current;
+    if (cache.index === index && cache.start === start) return cache.ids;
+    const ids = index.loopAt(start, loopScratch.current);
+    if (cache.index === index && sameIds(cache.ids, ids)) {
+      // Moving across facets of the same closed ring (or along one open chain)
+      // yields identical content in canonical order. Keep the old array so the
+      // loop identity, split cache and hover buffer revision stay unchanged.
+      cache.start = start;
+      return cache.ids;
+    }
+    // Hand the scratch contents over as the new cached loop and keep the old
+    // cached array as scratch, so the scratch buffer never aliases ids handed
+    // to the split cache or click handler. The split may still reference that
+    // old array (e.g. a click that changed the loop before the next hover
+    // frame), so drop it before the buffer becomes reusable scratch.
+    const previous = cache.ids;
+    if (loopSplit.current.loop === previous) loopSplit.current.loop = null;
+    cache.index = index;
+    cache.start = start;
+    cache.ids = ids;
+    loopScratch.current = previous;
+    return cache.ids;
   }
 
   function scheduleHover() {
@@ -275,8 +364,47 @@ export function useEdgeSelection(
         return;
       }
       const { x, y } = pointer.current;
-      const under = brushHits(x, y, x, y, []);
       const selected = state.selected!;
+
+      if (state.selectionMode === 'loop') {
+        const under = brushHits(x, y, x, y, loopPick.current);
+        if (under.length === 0) {
+          controller.edgeView.setHover(null);
+          updateRing(true, paint.current !== null, 0);
+          return;
+        }
+        // The nearest visible feature edge seeds the whole loop, hidden edges
+        // included. Split it by the current selection so the colours show what
+        // a left or right click would change, exactly like the brush. Cache
+        // the split against loop identity, selection mask and mode so camera
+        // frames (and hover moves within the same loop) do no O(loop) work.
+        const loop = loopFor(under[0]);
+        if (loop.length === 0) {
+          controller.edgeView.setHover(null);
+          updateRing(true, paint.current !== null, 0);
+          return;
+        }
+        const mode = currentMode();
+        const split = loopSplit.current;
+        const groups = split.groups;
+        if (split.loop !== loop || split.selection !== selected || split.mode !== mode) {
+          split.loop = loop;
+          split.selection = selected;
+          split.mode = mode;
+          groups.add.length = 0;
+          groups.remove.length = 0;
+          for (const id of loop) {
+            if (selected[id]) groups.remove.push(id);
+            else groups.add.push(id);
+          }
+          split.revision++;
+        }
+        controller.edgeView.setHover(groups, mode, split.revision);
+        updateRing(true, paint.current !== null, loop.length);
+        return;
+      }
+
+      const under = brushHits(x, y, x, y, []);
       // Everything under the ring: unselected edges are add candidates,
       // selected ones are removal candidates.
       const add = under.filter((id) => !selected[id]);
@@ -301,6 +429,36 @@ export function useEdgeSelection(
     if (!controller) return;
 
     pointer.current = { x: event.clientX, y: event.clientY, alt: event.altKey, over: true };
+
+    if (state.selectionMode === 'loop') {
+      const under = brushHits(event.clientX, event.clientY, event.clientX, event.clientY, hits.current);
+      const start = under.length > 0 ? under[0] : -1;
+      if (start < 0) {
+        scheduleHover();
+        return; // no loop under the cursor: let the camera own the drag
+      }
+      const loop = loopFor(start);
+      if (loop.length === 0) return;
+      event.preventDefault();
+      stageRef.current?.setPointerCapture(event.pointerId);
+      controller.controls.enabled = false;
+
+      // Left adds the whole loop, right (or Alt+left) removes it. The drag is
+      // captured until release but does not paint further loops.
+      const value: 0 | 1 = event.button === 2 || event.altKey ? 0 : 1;
+      state.rememberSelection();
+      paint.current = {
+        value,
+        pointerId: event.pointerId,
+        lastX: event.clientX,
+        lastY: event.clientY,
+        loop: true,
+      };
+      state.toggleEdges(loop, value === 1);
+      scheduleHover();
+      return;
+    }
+
     const under = brushHits(event.clientX, event.clientY, event.clientX, event.clientY, hits.current);
     if (under.length === 0 && !overModel(event.clientX, event.clientY)) return; // orbit / pan
 
@@ -311,7 +469,13 @@ export function useEdgeSelection(
     // Left adds, right removes. Alt+left also removes for trackpad users.
     const value: 0 | 1 = event.button === 2 || event.altKey ? 0 : 1;
     state.rememberSelection();
-    paint.current = { value, pointerId: event.pointerId, lastX: event.clientX, lastY: event.clientY };
+    paint.current = {
+      value,
+      pointerId: event.pointerId,
+      lastX: event.clientX,
+      lastY: event.clientY,
+      loop: false,
+    };
     if (under.length > 0) state.toggleEdges(under, value === 1);
     scheduleHover();
   };
@@ -326,7 +490,7 @@ export function useEdgeSelection(
     pointer.current.over = true;
 
     const active = paint.current;
-    if (active && active.pointerId === event.pointerId) {
+    if (active && active.pointerId === event.pointerId && !active.loop) {
       const swept = brushHits(active.lastX, active.lastY, event.clientX, event.clientY, hits.current);
       if (swept.length > 0) useApp.getState().toggleEdges(swept, active.value === 1);
       active.lastX = event.clientX;

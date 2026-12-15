@@ -4,7 +4,8 @@ import { buildEdgeTable } from './topo/build';
 import { buildTopology, type MeshTopology } from './topo/topology';
 import { UnionFind } from './topo/unionFind';
 
-const AREA_EPS = 1e-8;
+/** A triangle under this area (mm²) is degenerate to the export gate. */
+export const AREA_EPS = 1e-8;
 
 /**
  * Cheap, topology-free metadata for the viewport's first paint. Full shells /

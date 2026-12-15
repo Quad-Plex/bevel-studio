@@ -1,6 +1,6 @@
 import { Fragment } from 'react';
 import { useApp } from '../state/store';
-import { HINTS_ORBIT, HINTS_SELECT } from './shortcuts';
+import { HINTS_LOOP, HINTS_ORBIT, HINTS_SELECT } from './shortcuts';
 
 /**
  * A short, permanent legend under the viewport. It follows the active tool, so
@@ -11,10 +11,11 @@ import { HINTS_ORBIT, HINTS_SELECT } from './shortcuts';
 export function HintBar() {
   const meta = useApp((state) => state.meta);
   const orbiting = useApp((state) => state.tool === 'orbit' || state.navHeld);
+  const selectionMode = useApp((state) => state.selectionMode);
   const setHelpOpen = useApp((state) => state.setHelpOpen);
   if (!meta) return null;
 
-  const hints = orbiting ? HINTS_ORBIT : HINTS_SELECT;
+  const hints = orbiting ? HINTS_ORBIT : selectionMode === 'loop' ? HINTS_LOOP : HINTS_SELECT;
 
   return (
     <div className="hintbar" role="note" aria-label="Controls">

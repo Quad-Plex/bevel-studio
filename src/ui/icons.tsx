@@ -200,6 +200,16 @@ export function WireframeIcon(props: IconProps) {
   );
 }
 
+/** An edge loop with a solid near side and a dotted far side. */
+export function HiddenEdgesIcon(props: IconProps) {
+  return (
+    <Icon {...props}>
+      <path d="M3.1 11.2c1.8 2 4.2 3 6.9 3s5.1-1 6.9-3" />
+      <path d="M3.1 8.8c1.8-2 4.2-3 6.9-3s5.1 1 6.9 3" strokeDasharray="1.4 2.2" />
+    </Icon>
+  );
+}
+
 export function SmoothShadeIcon(props: IconProps) {
   return (
     <Icon {...props}>

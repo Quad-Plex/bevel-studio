@@ -17,17 +17,19 @@
  *    moved or made thin, which a flip or a collapse could not promise (a flip of one leaves a
  *    triangle as thin as the neighbour it was cut from).
  *  - Last, a triangle still of no area (its neighbours are slivers too, and nothing may move by what
- *    a collapse or a flip would take) has its middle corner moved a few single-precision steps (10 µm
+ *    a collapse or a flip would take) has its middle corner moved a few single-precision steps (10 nm
  *    at the least, each corner by its own multiple of it, so that a run of them along one line does not
  *    stay on it) toward the far corner of a sound triangle beside it: the triangle has an area an STL
  *    keeps, and the part changes by a hundred-millionth of a cubic millimetre.
- *  - A needle (two long edges and one of a few microns, whose tip is two corners all but on
+ *  - A needle (two long edges and one of tens of microns, whose tip is two corners all but on
  *    one another) cannot be flipped into anything sounder, so its short edge is collapsed:
  *    the two corners merge, at the one that belongs to the part's own surface when there is
  *    such a one (that never moves) and halfway otherwise, which moves nothing by more than
  *    half of `NEEDLE_EDGE`. A collapse is refused when it would pinch the surface (the usual
  *    link condition) or turn any triangle round it.
  */
+
+import { AREA_EPS } from '../meta';
 
 type V3 = [number, number, number];
 
@@ -46,6 +48,8 @@ const TURN_COS = 0.25;
 
 /** A triangle whose smallest altitude (mm) is below this has no area to speak of: its corners are in a line. */
 const DEGENERATE_ALTITUDE = 1e-7;
+/** A triangle whose area is below this (mm²) is zero-area to the export gate (`meta.ts`). */
+const DEGENERATE_AREA = AREA_EPS;
 /** The least a corner is moved to give a triangle of no area one (mm). */
 const NUDGE_MIN = 1e-5;
 
@@ -58,7 +62,7 @@ export interface SliverResult {
   collapsed: number;
   /** triangles of no area merged away with the two beside them */
   merged: number;
-  /** triangles of no area given one by moving a corner a few micrometres */
+  /** triangles of no area given one by moving a corner a few nanometres to a tenth of a micrometre */
   nudged: number;
 }
 
@@ -67,12 +71,22 @@ const cross = (a: V3, b: V3): V3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[
 const dot = (a: V3, b: V3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const len = (a: V3) => Math.hypot(a[0], a[1], a[2]);
 
-/** Smallest altitude and unit normal (null when there is no area at all) of the triangle a, b, c. */
-function shape(a: V3, b: V3, c: V3): { height: number; normal: V3 | null } {
+/** Smallest altitude, triangle area and unit normal (null when there is no area at all) of the triangle a, b, c. */
+function shape(a: V3, b: V3, c: V3): { height: number; area: number; normal: V3 | null } {
   const n = cross(sub(b, a), sub(c, a));
   const l = len(n);
   const longest = Math.max(len(sub(b, a)), len(sub(c, a)), len(sub(c, b)));
-  return { height: longest > 0 ? l / longest : 0, normal: l > 0 ? [n[0] / l, n[1] / l, n[2] / l] : null };
+  return {
+    height: longest > 0 ? l / longest : 0,
+    area: l / 2,
+    normal: l > 0 ? [n[0] / l, n[1] / l, n[2] / l] : null,
+  };
+}
+
+/** Whether a triangle is "no area" for the export gate: flat in height or under its area threshold. */
+function noArea(a: V3, b: V3, c: V3): boolean {
+  const s = shape(a, b, c);
+  return s.height < DEGENERATE_ALTITUDE || s.area < DEGENERATE_AREA;
 }
 
 /**
@@ -107,7 +121,6 @@ export function cleanSlivers(
   const tri = Uint32Array.from(indices);
   const alive = new Uint8Array(T).fill(1);
   const point = (v: number): V3 => [pos[v * 3], pos[v * 3 + 1], pos[v * 3 + 2]];
-  const heightOf = (t: number): number => shape(point(tri[t * 3]), point(tri[t * 3 + 1]), point(tri[t * 3 + 2])).height;
 
   // any sliver at all? (scalar arithmetic: this runs over every triangle of every result)
   let any = false;
@@ -126,8 +139,10 @@ export function cleanSlivers(
     const wz = pos[c + 2] - pos[b + 2];
     const n2 = (uy * vz - uz * vy) ** 2 + (uz * vx - ux * vz) ** 2 + (ux * vy - uy * vx) ** 2;
     const longest2 = Math.max(ux * ux + uy * uy + uz * uz, vx * vx + vy * vy + vz * vz, wx * wx + wy * wy + wz * wz);
-    // the smallest altitude is twice the area over the longest edge: n / longest < altitude
-    if (n2 < altitude * altitude * longest2) any = true;
+    // the smallest altitude is twice the area over the longest edge: n / longest < altitude.
+    // Also catch a tiny triangle whose area is below the export gate's zero-area limit even
+    // when its altitude is above a large-result cleanup threshold.
+    if (n2 < altitude * altitude * longest2 || n2 < (2 * DEGENERATE_AREA) ** 2) any = true;
   }
   if (!any) return null;
 
@@ -154,7 +169,10 @@ export function cleanSlivers(
   let merged = 0;
   const mergePass = (): boolean => {
     const bad: number[] = [];
-    for (let t = 0; t < T; t++) if (alive[t] && heightOf(t) < DEGENERATE_ALTITUDE) bad.push(t);
+    for (let t = 0; t < T; t++) {
+      if (!alive[t]) continue;
+      if (noArea(point(tri[t * 3]), point(tri[t * 3 + 1]), point(tri[t * 3 + 2]))) bad.push(t);
+    }
     if (bad.length === 0) return false;
     // the triangles at each middle corner, counted once for all of them
     const corners = new Set<number>();
@@ -305,7 +323,11 @@ export function cleanSlivers(
   // --- needles ------------------------------------------------------------------------
   let collapsed = 0;
   const needles: number[] = [];
-  for (let t = 0; t < T; t++) if (alive[t] && heightOf(t) < altitude) needles.push(t);
+  for (let t = 0; t < T; t++) {
+    if (!alive[t]) continue;
+    const s = shape(point(tri[t * 3]), point(tri[t * 3 + 1]), point(tri[t * 3 + 2]));
+    if (s.height < altitude || s.area < DEGENERATE_AREA) needles.push(t);
+  }
   if (needles.length > 0 && collapse) {
     const core = new Set<number>();
     for (const t of needles) for (let k = 0; k < 3; k++) core.add(tri[t * 3 + k]);
@@ -342,7 +364,9 @@ export function cleanSlivers(
       return shape(p[0], p[1], p[2]).normal;
     };
     for (const t of needles) {
-      if (!alive[t] || !(heightOf(t) < altitude)) continue;
+      if (!alive[t]) continue;
+      const current = shape(point(tri[t * 3]), point(tri[t * 3 + 1]), point(tri[t * 3 + 2]));
+      if (!(current.height < altitude || current.area < DEGENERATE_AREA)) continue;
       // its shortest edge
       let k = 0;
       const ends = [0, 1, 2].map((i) => [tri[t * 3 + i], tri[t * 3 + ((i + 1) % 3)]]);
@@ -424,7 +448,9 @@ export function cleanSlivers(
   let nudged = 0;
   {
     const still: number[] = [];
-    for (let t = 0; t < T; t++) if (alive[t] && heightOf(t) < DEGENERATE_ALTITUDE) still.push(t);
+    for (let t = 0; t < T; t++) {
+      if (alive[t] && noArea(point(tri[t * 3]), point(tri[t * 3 + 1]), point(tri[t * 3 + 2]))) still.push(t);
+    }
     const middles = new Map<number, number>(); // triangle -> its middle corner
     for (const t of still) {
       const lengths = [0, 1, 2].map((k) => len(sub(point(tri[t * 3 + ((k + 1) % 3)]), point(tri[t * 3 + k]))));
@@ -437,7 +463,12 @@ export function cleanSlivers(
     const sound = new Map<number, number[]>();
     if (wanted.size > 0) {
       for (let t = 0; t < T; t++) {
-        if (!alive[t] || heightOf(t) < DEGENERATE_ALTITUDE) continue;
+        if (
+          !alive[t] ||
+          noArea(point(tri[t * 3]), point(tri[t * 3 + 1]), point(tri[t * 3 + 2]))
+        ) {
+          continue;
+        }
         for (let k = 0; k < 3; k++) {
           const v = tri[t * 3 + k];
           if (!wanted.has(v)) continue;
@@ -462,10 +493,21 @@ export function cleanSlivers(
       if (!(l > 0)) continue;
       const along: V3 = [line[0] / l, line[1] / l, line[2] / l];
       const pb = point(b);
-      // the far corner, off the line, of the sound triangle that reaches farthest from it
+      // The far corner, off the line, of the sound triangle that reaches farthest
+      // from it. If every neighbour is itself below the area limit, use any alive
+      // triangle at the corner: a cluster of sub-threshold neighbours must still
+      // have a direction to move in.
+      let candidates = sound.get(b) ?? [];
+      if (candidates.length === 0) {
+        candidates = [];
+        for (let o = 0; o < T; o++) {
+          if (!alive[o] || o === t) continue;
+          if (tri[o * 3] === b || tri[o * 3 + 1] === b || tri[o * 3 + 2] === b) candidates.push(o);
+        }
+      }
       let best: V3 | null = null;
       let far = 0;
-      for (const o of sound.get(b) ?? []) {
+      for (const o of candidates) {
         for (let i = 0; i < 3; i++) {
           const w = tri[o * 3 + i];
           if (w === b) continue;
@@ -481,29 +523,67 @@ export function cleanSlivers(
       if (!best || !(far > 0)) continue;
       // The move is local: its scale is the triangle's own size, not how far the
       // part sits from the origin (a corner at 1e5 mm used to move 0.27 mm, which
-      // is a dent). The caps keep it inside the geometry already there: a twentieth
-      // of the long edge and a quarter of the sound neighbour's height.
+      // is a dent). For a triangle of no area, the step must at least lift its
+      // area over the export gate's threshold; the caps keep it near the geometry
+      // already there (8 long edges and half the neighbour's extent).
       const local = Math.max(l, far);
-      let step = Math.max(NUDGE_MIN, 8 * 1.2e-7 * local) * (1 + 3 * ((b * 0.6180339887498949) % 1));
-      step = Math.min(step, 0.05 * l, 0.25 * far);
-      const nx = pb[0] + (best[0] / far) * step;
-      const ny = pb[1] + (best[1] / far) * step;
-      const nz = pb[2] + (best[2] / far) * step;
+      const required = (2.1 * DEGENERATE_AREA) / l;
+      let step = Math.max(NUDGE_MIN, 8 * 1.2e-7 * local, required) * (1 + 3 * ((b * 0.6180339887498949) % 1));
+      step = Math.min(step, 8 * l, 0.5 * far);
+      const ox = pb[0], oy = pb[1], oz = pb[2];
+      // The exported positions are float32. Round the moved corner before every
+      // area check, so a move that rounds back under the threshold is rejected
+      // rather than reported as a nudge.
+      const nx = Math.fround(ox + (best[0] / far) * step);
+      const ny = Math.fround(oy + (best[1] / far) * step);
+      const nz = Math.fround(oz + (best[2] / far) * step);
       pos[b * 3] = nx;
       pos[b * 3 + 1] = ny;
       pos[b * 3 + 2] = nz;
+      // Only a move that actually lifts every triangle at the corner over the
+      // export gate's area threshold is reported as a nudge; otherwise put the
+      // corner back. A cluster can share a corner between several sub-threshold
+      // triangles, and fixing only the triggering one would leave another behind.
+      let fixed = true;
+      for (let o = 0; o < T && fixed; o++) {
+        if (!alive[o]) continue;
+        if (tri[o * 3] !== b && tri[o * 3 + 1] !== b && tri[o * 3 + 2] !== b) continue;
+        if (shape(point(tri[o * 3]), point(tri[o * 3 + 1]), point(tri[o * 3 + 2])).area < DEGENERATE_AREA) {
+          fixed = false;
+        }
+      }
+      if (!fixed) {
+        pos[b * 3] = ox;
+        pos[b * 3 + 1] = oy;
+        pos[b * 3 + 2] = oz;
+        continue;
+      }
       // At a far coordinate the move may be below one float32 step and round back
       // to where it was: that is not a nudge, and must not be reported as one.
       if (
-        Math.fround(nx) === pb[0] &&
-        Math.fround(ny) === pb[1] &&
-        Math.fround(nz) === pb[2]
-      ) continue;
+        Math.fround(nx) === ox &&
+        Math.fround(ny) === oy &&
+        Math.fround(nz) === oz
+      ) {
+        pos[b * 3] = ox;
+        pos[b * 3 + 1] = oy;
+        pos[b * 3 + 2] = oz;
+        continue;
+      }
       moved.add(b);
       nudged++;
     }
   }
   if (flipped === 0 && collapsed === 0 && merged === 0 && nudged === 0) return null;
+  // A cleanup that still leaves a triangle under the export gate's area is not
+  // a cleanup: the caller can try a lower level (or reject the result) instead
+  // of accepting a mesh that would still block export.
+  for (let t = 0; t < T; t++) {
+    if (!alive[t]) continue;
+    if (shape(point(tri[t * 3]), point(tri[t * 3 + 1]), point(tri[t * 3 + 2])).area < DEGENERATE_AREA) {
+      return null;
+    }
+  }
 
   // --- compact ------------------------------------------------------------------------
   const remap = new Int32Array(V).fill(-1);
@@ -520,5 +600,20 @@ export function cleanSlivers(
       outIndices.push(remap[v]);
     }
   }
-  return { positions: Float32Array.from(outPositions), indices: Uint32Array.from(outIndices), keep: alive, flipped, collapsed, merged, nudged };
+  const outPositions32 = Float32Array.from(outPositions);
+  const outIndices32 = Uint32Array.from(outIndices);
+  // Recheck against the actual float32 output, not the float64 scratch values:
+  // a rounded nudge can otherwise leave a triangle under the export area again.
+  for (let t = 0; t < outIndices32.length; t += 3) {
+    const a = outIndices32[t] * 3, b = outIndices32[t + 1] * 3, c = outIndices32[t + 2] * 3;
+    const ux = outPositions32[b] - outPositions32[a], uy = outPositions32[b + 1] - outPositions32[a + 1], uz = outPositions32[b + 2] - outPositions32[a + 2];
+    const vx = outPositions32[c] - outPositions32[a], vy = outPositions32[c + 1] - outPositions32[a + 1], vz = outPositions32[c + 2] - outPositions32[a + 2];
+    if (
+      Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx) / 2 <
+      DEGENERATE_AREA
+    ) {
+      return null;
+    }
+  }
+  return { positions: outPositions32, indices: outIndices32, keep: alive, flipped, collapsed, merged, nudged };
 }

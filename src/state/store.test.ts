@@ -178,6 +178,8 @@ describe('unsaved changes', () => {
     state().setParams({ smoothing: 'flat' });
     state().setShowWireframe(true);
     state().setShowPreview(false);
+    state().setShowOccludedEdges(false);
+    state().setSelectionMode('loop');
     state().setBrush({ radius: 20, filter: 'outside' });
     state().setTool('orbit');
     expect(state().dirty).toBe(false);
@@ -204,6 +206,34 @@ describe('unsaved changes', () => {
     state().markSaved();
     state().resetParams(); // already there: no new edit, no history
     expect(state().dirty).toBe(false);
+  });
+});
+
+describe('selection view settings', () => {
+  beforeEach(() => {
+    useApp.getState().reset();
+    open();
+  });
+
+  it('starts in brush mode with dotted hidden edges on and changes without dirtying', () => {
+    const state = () => useApp.getState();
+    expect(state().selectionMode).toBe('brush');
+    expect(state().showOccludedEdges).toBe(true);
+
+    state().markSaved();
+    state().setSelectionMode('loop');
+    state().setShowOccludedEdges(false);
+    expect(state().selectionMode).toBe('loop');
+    expect(state().showOccludedEdges).toBe(false);
+    expect(state().dirty).toBe(false);
+  });
+
+  it('restores both defaults on reset', () => {
+    useApp.getState().setSelectionMode('loop');
+    useApp.getState().setShowOccludedEdges(false);
+    useApp.getState().reset();
+    expect(useApp.getState().selectionMode).toBe('brush');
+    expect(useApp.getState().showOccludedEdges).toBe(true);
   });
 });
 

@@ -25,7 +25,11 @@ import { computeBasicMeta } from '../meta';
 import type { BevelParams, BevelResult, MeshData, MeshWarning, Vec3 } from '../types';
 import { buildBvh, type TriangleBvh } from './bvh';
 import { BAND, linkChains, planBevel, type PlannedSweep, type PlannedWrap } from './plan';
-import { countSelfIntersections } from './selfIntersection';
+import {
+  classifyCrossings,
+  sourceCrossingSummary,
+  type CrossingClassification,
+} from './inheritedCrossings';
 import { countInsideFacingFast } from './insideFacing';
 import { stitchSteps } from './stitch';
 import { cleanSlivers, SLIVER_ALTITUDE } from './slivers';
@@ -136,6 +140,11 @@ export interface BevelKernelOptions {
  * (see `crossingsChecked`).
  */
 export const CHECK_MAX_TRIANGLES = 20_000;
+/**
+ * Above this many source triangles, a preview does not look for self-intersections
+ * the input already has (the export still does, if its result comes out crossed).
+ */
+const SOURCE_CROSSING_WARN_MAX_TRIANGLES = 300_000;
 /**
  * A shell the cuts leave that the part did not have is a loose fragment when it holds less than this
  * share of the cube of the width asked for (a cube of 0.46 widths on a side).
@@ -678,6 +687,8 @@ interface CleanupResult {
 interface Attempt extends CleanupResult {
   /** centroids of the triangles that cross, with `crossings` */
   crossingPoints?: Vec3[];
+  /** what the crossing count found when it was split into inherited and introduced pairs */
+  crossingInfo?: CrossingClassification;
   buildMs: number;
   booleanMs: number;
   failedSolids: number;
@@ -686,16 +697,17 @@ interface Attempt extends CleanupResult {
 }
 
 /** Drop zero-volume fragments, weld at 1e-3 and rebuild the Manifold. */
-function cleanup(raw: Manifold, baseVolume: number, instance: ManifoldToplevel, stitchStep = 0, tidy: Tidy | null = { scale: 1 }, debris: Debris | null = null): CleanupResult {
+function cleanup(baseMesh: MeshData, raw: Manifold, baseVolume: number, instance: ManifoldToplevel, stitchStep = 0, tidy: Tidy | null = { scale: 1 }, debris: Debris | null = null): CleanupResult {
   const parts = raw.decompose();
   // Every handle made here that the result does not carry is released when this
   // returns: they are WASM allocations the garbage collector cannot see.
-  const result = cleanupParts(raw, parts, baseVolume, instance, stitchStep, tidy, debris);
+  const result = cleanupParts(baseMesh, raw, parts, baseVolume, instance, stitchStep, tidy, debris);
   for (const part of parts) if (part !== result.manifold) free(part);
   return result;
 }
 
 function cleanupParts(
+  baseMesh: MeshData,
   raw: Manifold,
   parts: Manifold[],
   baseVolume: number,
@@ -794,7 +806,9 @@ function cleanupParts(
           // together enough to cross, or leave a triangle facing into the part. (The
           // same checks as on the result, which skip the very large ones.)
           const defects = (m: MeshData): number =>
-            m.indices.length / 3 > CHECK_MAX_TRIANGLES ? 0 : countSelfIntersections(m) + countInsideFacingFast(m);
+            m.indices.length / 3 > CHECK_MAX_TRIANGLES
+              ? 0
+              : classifyCrossings(baseMesh, m).introduced + countInsideFacingFast(m);
           if (defects(stitchedMesh.mesh) > 0 && defects(stitchedMesh.mesh) > defects(final.mesh)) accepted = false;
         }
         if (accepted && trial && stitchedMesh) {
@@ -815,14 +829,20 @@ function cleanupParts(
       // The whole cleanup first. If it costs more volume than the bevel can spare (a collapse, or the
       // flips across the warped quads of a twisted part) or brings two surfaces together, it is tried
       // without the collapses, and then with only the merges and the nudges, which move nothing or
-      // micrometres: one bad collapse used to take the lot with it, the zero-area triangles too.
+      // nanometres to a tenth of a micrometre: one bad collapse used to take the lot with it, the
+      // zero-area triangles too.
       // the defects of a mesh (crossings and triangles facing in) are counted once and handed on
       const measure = (m: MeshData): { crossings: number; inside: number } =>
-        m.indices.length / 3 > CHECK_MAX_TRIANGLES ? { crossings: 0, inside: 0 } : { crossings: countSelfIntersections(m), inside: countInsideFacingFast(m) };
+        m.indices.length / 3 > CHECK_MAX_TRIANGLES
+          ? { crossings: 0, inside: 0 }
+          : { crossings: classifyCrossings(baseMesh, m).introduced, inside: countInsideFacingFast(m) };
       let before: { crossings: number; inside: number } | null = null;
       for (const level of [2, 1, 0] as const) {
         const tidied = cleanSlivers(final.mesh.positions, final.mesh.indices, mask, large ? 2e-7 : SLIVER_ALTITUDE * tidy.scale, tidy.scale, level);
-        if (!tidied) break;
+        // A null at one level can mean "nothing to do" or "the result still had a
+        // triangle under the export area": try the lower levels, whose moves are
+        // smaller, before giving up on the cleanup.
+        if (!tidied) continue;
         let ids: Uint32Array | null = null;
         if (final.faceIds) {
           ids = new Uint32Array(tidied.indices.length / 3);
@@ -846,7 +866,8 @@ function cleanupParts(
         if (accepted && trial) {
           tidiedMesh = manifoldToMeshWithFaces(trial);
           // Flips and merges alone move nothing (the same corners are joined the other way), so only
-          // the collapses and nudges, which move corners by microns, are checked for what they might cross.
+          // the collapses and nudges, which move corners by nanometres to a tenth of a micrometre,
+          // are checked for what they might cross.
           if (tidied.collapsed + tidied.nudged > 0) {
             const after = measure(tidiedMesh.mesh);
             if (after.crossings + after.inside > 0) {
@@ -1024,7 +1045,7 @@ function relieveCrossings(
       for (let k = 0; k < 3; k++) for (let c = 0; c < 3; c++) out[c] += m.positions[m.indices[t * 3 + k] * 3 + c] / 3;
       return out;
     };
-    countSelfIntersections(m, (a, b) => {
+    classifyCrossings(mesh, m, (a, b) => {
       if (points.length < 400) points.push(centre(a), centre(b));
     });
     if (points.length === 0) break;
@@ -1421,7 +1442,7 @@ function bevelOnce(
 
     let cleaned: CleanupResult;
     try {
-      cleaned = cleanup(raw, volumeBefore, instance, stitchStep, options.slivers !== false ? { scale: sliverScale } : null, {
+      cleaned = cleanup(mesh, raw, volumeBefore, instance, stitchStep, options.slivers !== false ? { scale: sliverScale } : null, {
         volume: LOOSE_FRAGMENT * requested ** 3,
         source: () => {
           baseShells(cached);
@@ -1470,10 +1491,12 @@ function bevelOnce(
   let booleanMs = 0;
   // Manifold status proves topology, not geometry: a mesh can be closed and
   // still have triangles passing through each other. Only check small results
-  // (the O(n²) SAT pass would dominate a million-triangle export).
+  // (the O(n²) SAT pass would dominate a million-triangle export). A source
+  // mesh that already crosses itself does not make every attempt defective:
+  // only pairs outside its existing crossing regions count as a defect.
   const crossings = (a: Attempt): number => {
     if (!a.ok || a.mesh.indices.length / 3 > CHECK_MAX_TRIANGLES) return 0;
-    if (a.crossings === undefined) {
+    if (a.crossingInfo === undefined) {
       const points: Vec3[] = [];
       const { positions: p, indices: idx } = a.mesh;
       const centroid = (t: number): Vec3 => [
@@ -1481,10 +1504,12 @@ function bevelOnce(
         (p[idx[t * 3] * 3 + 1] + p[idx[t * 3 + 1] * 3 + 1] + p[idx[t * 3 + 2] * 3 + 1]) / 3,
         (p[idx[t * 3] * 3 + 2] + p[idx[t * 3 + 1] * 3 + 2] + p[idx[t * 3 + 2] * 3 + 2]) / 3,
       ];
-      a.crossings = countSelfIntersections(a.mesh, (i, j) => points.push(centroid(i), centroid(j)));
+      const classified = classifyCrossings(mesh, a.mesh, (i, j) => points.push(centroid(i), centroid(j)));
+      a.crossings = classified.introduced;
+      a.crossingInfo = classified;
       a.crossingPoints = points;
     }
-    return a.crossings;
+    return a.crossings ?? 0;
   };
   // A membrane of base material left between two cutters, or a skin coplanar with
   // a wall, is closed and does not cross anything, but its triangles face into the
@@ -1663,9 +1688,27 @@ function bevelOnce(
   meta.watertight = chosen.ok;
 
   const triangleCount = chosen.mesh.indices.length / 3;
-  const selfIntersections = crossings(chosen);
   const crossingsChecked = triangleCount <= CHECK_MAX_TRIANGLES;
   const facingInside = insideFacing(chosen);
+  let selfIntersections = crossings(chosen);
+  const crossingInfo = chosen.crossingInfo;
+  // Some files already cross themselves before Bevel Studio opens them. Those
+  // pairs are kept and only warned about; a pair the bevel adds is still an
+  // error and blocks export.
+  if (crossingInfo && crossingInfo.inherited > 0) {
+    warnings.push({
+      code: 'bevel.inheritedCrossings',
+      severity: 'warning',
+      message: `The input mesh already contains ${crossingInfo.sourceCount} self-intersecting triangle pair${crossingInfo.sourceCount === 1 ? '' : 's'}. The bevel keeps them${selfIntersections === 0 ? ', and the export will include them with a warning.' : ', but it also adds crossings that block the export.'}`,
+    });
+  }
+  if (selfIntersections > 0) {
+    warnings.push({
+      code: 'bevel.selfIntersection',
+      severity: 'error',
+      message: `The bevel produced ${selfIntersections} self-intersecting triangle pair${selfIntersections === 1 ? '' : 's'}. Reduce the width or deselect the tight corners before exporting.`,
+    });
+  }
   if (chosen.ok && !crossingsChecked) {
     warnings.push({
       code: 'bevel.crossingsDeferred',
@@ -1673,18 +1716,23 @@ function bevelOnce(
       message: `The result has ${triangleCount} triangles: it is checked for crossing triangles when you export, not while you edit.`,
     });
   }
+  // A large result is not crossing-checked while it is edited; still tell the
+  // user now when the input already crosses itself and will be exported as-is.
+  if (chosen.ok && !crossingsChecked && mesh.indices.length / 3 <= SOURCE_CROSSING_WARN_MAX_TRIANGLES) {
+    const source = sourceCrossingSummary(mesh);
+    if (source.count > 0 && !source.overflowed) {
+      warnings.push({
+        code: 'bevel.inheritedCrossings',
+        severity: 'warning',
+        message: `The input mesh already contains ${source.count} self-intersecting triangle pair${source.count === 1 ? '' : 's'}. They are checked on export: unchanged input crossings are kept with a warning, new crossings block.`,
+      });
+    }
+  }
   if (facingInside > 0) {
     warnings.push({
       code: 'bevel.insideFacing',
       severity: 'warning',
       message: `${facingInside} triangle${facingInside === 1 ? '' : 's'} of the result face into the part (a thin membrane between two bevels). Check the corners, or try a slightly different width.`,
-    });
-  }
-  if (selfIntersections > 0) {
-    warnings.push({
-      code: 'bevel.selfIntersection',
-      severity: 'error',
-      message: `The bevel produced ${selfIntersections} self-intersecting triangle pairs. Reduce the width or deselect the tight corners before exporting.`,
     });
   }
 

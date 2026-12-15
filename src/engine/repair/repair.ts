@@ -19,6 +19,34 @@ export const SMALL_SHELL_FRACTION = 0.001;
 export const SLIVER_ALTITUDE = 0.05;
 /** Only edges this short are collapsed while removing sliver triangles. */
 export const SLIVER_EDGE = 0.05;
+/**
+ * A collapse candidate must be needle-thin: its longest edge at least this
+ * many times its altitude. The threshold is conservative and sits at the
+ * measured boundary, not in a clean physical gap: in the leg fixture, among
+ * candidates at least 0.5 mm long, preserved aspects go up to 99.67:1
+ * (0.895 mm long, 0.009 mm altitude) and collapsed ones begin at 100.34:1,
+ * while the reference hook's collapsed knife walls start at 101.9:1 (2.272 mm
+ * long; its 35 mm wall is 0.021 mm wide, about 1 640:1). Short preserved
+ * strips below the 0.5 mm floor can be much thinner (up to 8 945:1; see
+ * SLIVER_MIN_LENGTH).
+ */
+export const SLIVER_ASPECT = 100;
+/**
+ * ... and long enough to be a wall or a stray needle, not a tiny triangle of a
+ * fine tessellation. Ten times the collapse width (0.5 mm). In the leg fixture's
+ * candidate pass (before collapse), short preserved candidates under 0.5 mm go
+ * up to 0.4999 mm long, and the needle-thin ones among them (aspect ≥ 100:1,
+ * which only this floor keeps) reach 8 945:1 and 0.4994 mm; the most extreme,
+ * 8 945:1, is 0.326 mm long at (-8.98, -19.89, 13.98), outside the plug-lip
+ * region. The dense plug-lip rim strips themselves are under 0.3 mm (longest
+ * 0.291 mm) and reach 373:1. The reference hook's knife walls start at 2.272 mm.
+ * Only long needles at least 0.5 mm long AND 100:1 collapse: short or moderately
+ * thin knife walls (for example 0.02 x 1.5 mm, about 75:1, or a 0.01 x 0.4 mm
+ * micro part) that the old uncapped R1b merged are intentionally preserved for
+ * a faithful import. A triangle long enough to pass both checks can only have
+ * one edge below SLIVER_EDGE.
+ */
+export const SLIVER_MIN_LENGTH = 0.5;
 
 export interface RepairStats {
   weldedVertices: number;
@@ -35,7 +63,7 @@ export interface RepairStats {
   windingConflicts: number;
   /** vertices merged while collapsing sliver triangles */
   sliverVertices: number;
-  /** triangles removed by the sliver collapse */
+  /** triangles removed by the sliver collapse (R1b), plus cap slivers flipped (R8) */
   sliverTriangles: number;
   /** closed shells wound inward that sit inside another shell: enclosed cavities, kept as they are */
   cavities: number;
@@ -76,10 +104,11 @@ export function repairMesh(input: MeshData): RepairResult {
   // Two things the first pass can get wrong, each tried in turn for as long as the
   // result is still open or has lost shells, keeping the best of them:
   //
-  // * The sliver collapse (R1b) takes the walls of a slit thinner than 0.05 mm for
-  //   tessellation slivers and merges them, which leaves a non-manifold edge where a
-  //   blind slit or pocket ends (a 0.02 mm slit 10 mm long in a block read 13 mm3 too
-  //   large and "not watertight"): the same file without it is a clean solid.
+  // * The sliver collapse (R1b) can take needle-thin walls of a slit thinner than
+  //   0.05 mm (long enough and thin enough to qualify) for tessellation slivers and
+  //   merge them, which leaves a non-manifold edge where a blind slit or pocket ends
+  //   (a 0.02 mm slit 10 mm long in a block read 13 mm3 too large and "not
+  //   watertight"): the same file without it is a clean solid.
   // * A file whose corners that belong together differ by more than 1e-4 mm (coordinates
   //   rounded in different ways, noise from a scan or a resampling) leaves cracks along
   //   every seam, and every crack is a hole the repair cannot close or a shell it drops
@@ -209,7 +238,11 @@ function repairOnce(input: MeshData, weldTolerance: number, collapseThinSlivers:
   // R1b — collapse tessellation slivers. The reference hook has a 35 mm wall
   // only 0.02 mm wide; the two sides are separate candidate edges with tiny
   // maxWidth, so the bevel used to vanish there. Merge the short edges of
-  // sub-0.05 mm-altitude triangles and drop the resulting degenerates.
+  // sub-0.05 mm-altitude needle triangles that are both thin enough
+  // (>= SLIVER_ASPECT x altitude) and long enough (>= SLIVER_MIN_LENGTH) —
+  // collapsing every tiny or moderately thin triangle turned dense curved
+  // rims into jagged chords — and drop the resulting degenerates. Short or
+  // moderately thin walls are deliberately preserved.
   if (collapseThinSlivers) {
     const slivers = collapseSlivers(mesh);
     mesh = slivers.mesh;
@@ -412,12 +445,15 @@ function buildRepairRecords(stats: RepairStats): RepairRecord[] {
 // ---------------------------------------------------------------------------
 
 /**
- * Collapse the shortest edge of triangles whose minimum altitude is below
+ * Collapse the short edge of needle triangles whose minimum altitude is below
  * SLIVER_ALTITUDE. This is a targeted weld: only vertices joined by a short
- * edge of an already-sliver triangle are merged, so unrelated surfaces that
- * happen to pass within 0.05 mm are left alone. Merged vertices use the
- * cluster centroid, then repeated-vertex triangles, duplicate faces and
- * unused vertices are dropped in that order.
+ * edge of a triangle that is both needle-thin (longest edge at least
+ * SLIVER_ASPECT times its altitude) and long enough to be a wall or stray
+ * needle (at least SLIVER_MIN_LENGTH) are merged, so unrelated surfaces that
+ * happen to pass within 0.05 mm, micro parts and the short dense strips of a
+ * finely tessellated curved rim are left alone even when they are very thin.
+ * Merged vertices use the cluster centroid, then repeated-vertex triangles,
+ * duplicate faces and unused vertices are dropped in that order.
  */
 function collapseSlivers(mesh: MeshData): {
   mesh: MeshData;
@@ -465,7 +501,12 @@ function collapseSlivers(mesh: MeshData): {
     const ca = Math.hypot(ax - cx, ay - cy, az - cz);
     const longest = Math.max(ab, bc, ca);
     if (!(longest > 0)) continue;
-    if (area2 / longest >= SLIVER_ALTITUDE) continue;
+    const altitude = area2 / longest;
+    if (altitude >= SLIVER_ALTITUDE) continue;
+    // Deliberately narrow: only long needles meeting both thresholds collapse;
+    // short/moderately thin walls and micro parts stay for a faithful import.
+    if (longest < SLIVER_ASPECT * altitude || longest < SLIVER_MIN_LENGTH) continue;
+    if (!(Math.min(ab, bc, ca) < SLIVER_EDGE)) continue; // R8's case (all edges long)
 
     sliverTriangles++;
     if (ab < SLIVER_EDGE) union.union(a, b);

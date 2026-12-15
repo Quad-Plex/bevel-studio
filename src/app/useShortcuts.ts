@@ -104,6 +104,21 @@ export function useShortcuts(): void {
           event.preventDefault();
           state.setShowWireframe(!state.showWireframe);
           break;
+        case 'h':
+          event.preventDefault();
+          state.setShowOccludedEdges(!state.showOccludedEdges);
+          break;
+        case 'l':
+          if (!state.edges) return;
+          event.preventDefault();
+          if (state.tool !== 'select') {
+            // From orbit, L enters loop select directly.
+            state.setTool('select');
+            state.setSelectionMode('loop');
+          } else {
+            state.setSelectionMode(state.selectionMode === 'loop' ? 'brush' : 'loop');
+          }
+          break;
         case 'c':
           // The toolbar's Original / Bevel switch is disabled without a selection
           // or a result; the key must not flip it behind the user's back.

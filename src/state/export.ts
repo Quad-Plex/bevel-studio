@@ -46,7 +46,7 @@ export async function exportModel(): Promise<void> {
   // stage so the footer starts with this job.
   state.setProgress(null);
   try {
-    const { bytes, name } = await getEngine().exportStl(Uint32Array.from(ids), params);
+    const { bytes, name, inheritedCrossings } = await getEngine().exportStl(Uint32Array.from(ids), params);
     const saved = await saveFile(bytes, name);
     // A cancelled dialog is not a failed export and not a save: no notice, and
     // the document stays dirty.
@@ -60,7 +60,8 @@ export async function exportModel(): Promise<void> {
       .getState()
       .setNotice(
         `Exported ${baseName(saved.where)} · ${formatNumber(bytes.byteLength / 1024, 0)} KB` +
-          (triangles ? ` · ${formatNumber(triangles)} triangles` : ''),
+          (triangles ? ` · ${formatNumber(triangles)} triangles` : '') +
+          (inheritedCrossings > 0 ? ' · kept the input mesh\'s existing crossings' : ''),
       );
   } catch (error) {
     useApp

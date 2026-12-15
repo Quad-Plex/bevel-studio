@@ -27,6 +27,15 @@ function altitude(positions: ArrayLike<number>, indices: ArrayLike<number>, t: n
   return n / longest;
 }
 
+/** The triangle's area in mm². */
+function area(positions: ArrayLike<number>, indices: ArrayLike<number>, t: number): number {
+  const p = (k: number) => [positions[indices[t * 3 + k] * 3], positions[indices[t * 3 + k] * 3 + 1], positions[indices[t * 3 + k] * 3 + 2]];
+  const [a, b, c] = [p(0), p(1), p(2)];
+  const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+  const v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+  return Math.hypot(u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]) / 2;
+}
+
 describe('cleanSlivers', () => {
   it('flips the long edge of a sliver whose middle corner lies on it, leaving the surface where it was', () => {
     // a (0,0), c (10,0), b (5, -0.0002) almost on the segment a-c, d (5,5) across it
@@ -122,9 +131,9 @@ describe('cleanSlivers', () => {
     expect([...edge.values()].every((n) => n === 2)).toBe(true);
   });
 
-  it('gives a triangle of no area one by moving its middle corner a few micrometres when nothing else can be done', () => {
+  it('gives a triangle of no area one by moving its middle corner a few nanometres when nothing else can be done', () => {
     // b is exactly on a-c, five triangles meet at it (no merge), and the triangle across a-c is itself a
-    // sliver (d 10 µm off the line), so a flip would only make another of the same: the corner is moved.
+    // sliver (d 10 nm off the line), so a flip would only make another of the same: the corner is moved.
     const positions = new Float32Array([0, 0, 0, 5, 0, 0, 10, 0, 0, 5, -0.00001, 0, 7, 5, 0, 2, 4, 0]);
     const [A, B, C, D, P, Q] = [0, 1, 2, 3, 4, 5];
     // (a, c, b) has no area; (a, d, c) is across it; (a, b, q), (b, p, q) and (b, c, p) are the face above
@@ -135,7 +144,7 @@ describe('cleanSlivers', () => {
     expect(result!.nudged).toBe(1);
     expect(result!.merged).toBe(0);
     expect(altitude(result!.positions, result!.indices, 0)).toBeGreaterThan(4e-6);
-    // the corner moved up, toward the face beside it, by a few micrometres and no more
+    // the corner moved up, toward the face beside it, by a few nanometres and no more
     const corner = Array.from({ length: result!.positions.length / 3 }, (_, i) => Array.from(result!.positions.slice(i * 3, i * 3 + 3))).filter((v) => Math.abs(v[0] - 5) < 1e-6 && v[1] > 0);
     expect(corner.length).toBe(1);
     expect(corner[0][1]).toBeGreaterThanOrEqual(1e-5 - 1e-9);
@@ -169,6 +178,50 @@ describe('cleanSlivers', () => {
     // rounds back; nothing changed and the cleanup reports nothing.
     const away = cleanSlivers(far, indices, null);
     expect(away).toBeNull();
+  });
+
+  it('nudges a tiny-area triangle above the large-result altitude threshold, as the export gate counts its area', () => {
+    // A 7.4 µm long sliver whose area is 3.33e-9 mm² (under the 1e-8 mm² export
+    // gate) but whose altitude is 0.9 nm (above DEGENERATE_ALTITUDE): a large
+    // result asks cleanSlivers for the 2e-7 mm altitude limit, and it must still
+    // be caught by the area threshold.
+    const positions = new Float32Array([
+      0, 0, 0,
+      0.0074, 0, 0,
+      0.0037, 0.0000009, 0,
+      0.0037, -0.00001, 0,
+      0.005, 0.005, 0,
+      0.002, 0.004, 0,
+    ]);
+    const indices = new Uint32Array([0, 2, 1, 0, 3, 2, 0, 1, 5, 1, 4, 5, 1, 2, 4]);
+    expect(area(positions, indices, 0)).toBeLessThan(1e-8);
+    expect(altitude(positions, indices, 0)).toBeGreaterThan(1e-7);
+    const result = cleanSlivers(positions, indices, null, 2e-7, 1, 0);
+    expect(result).not.toBeNull();
+    expect(result!.nudged).toBe(1);
+    expect(area(result!.positions, result!.indices, 0)).toBeGreaterThanOrEqual(1e-8);
+  });
+
+  it('still lifts a sub-micron-area triangle over the gate when its neighbours are tiny too', () => {
+    const positions = new Float32Array([
+      0, 0, 0,
+      0.0001, 0, 0,
+      0.00005, 0.00000001, 0,
+      0.00005, -0.000001, 0,
+      0.00008, 0.001, 0,
+      0.00002, 0.0008, 0,
+    ]);
+    const indices = new Uint32Array([0, 2, 1, 0, 3, 2, 0, 1, 5, 1, 4, 5, 1, 2, 4]);
+    expect(area(positions, indices, 0)).toBeLessThan(1e-8);
+    // Level 2's flips leave another sub-threshold triangle here; the cleanup must
+    // reject that result, and the kernel's lower-level pass must still clear the
+    // cluster without leaving any triangle under the export gate's area.
+    expect(cleanSlivers(positions, indices, null, 2e-7, 1, 2)).toBeNull();
+    const result = cleanSlivers(positions, indices, null, 2e-7, 1, 0);
+    expect(result).not.toBeNull();
+    for (let t = 0; t < result!.indices.length / 3; t++) {
+      expect(area(result!.positions, result!.indices, t), `triangle ${t}`).toBeGreaterThanOrEqual(1e-8);
+    }
   });
 
   it('only merges and nudges at level 0, and scales its limits down for a narrow bevel', () => {

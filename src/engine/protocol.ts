@@ -58,7 +58,14 @@ export type WorkerResponse =
       /** 0/1 per triangle; 1 marks a bevel-band face. */
       bevelFaces: ArrayBuffer;
     }
-  | { id: number; type: 'exported'; bytes: ArrayBuffer; name: string }
+  | {
+      id: number;
+      type: 'exported';
+      bytes: ArrayBuffer;
+      name: string;
+      /** source crossing pairs kept in the written mesh (0 when none) */
+      inheritedCrossings?: number;
+    }
   | { id: number; type: 'progress'; stage: string; value: number; epoch: number }
   | { id: number; type: 'error'; message: string; stage?: string; code?: 'superseded' };
 

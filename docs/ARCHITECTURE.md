@@ -35,18 +35,50 @@ each import. A job whose epoch no longer matches is answered with
    triangulation that bends least away from the surface round the hole, every fold spread
    thin and the folds few and flat, then a fan to the centroid), and nests the closed
    shells (`nesting.ts`) before turning any inside-out one, since the wall of a cavity is
-   wound inward too and stays, and removes tiny shells. A result that is still open, or lost
-   three shells as debris, is repaired again, first without the sliver collapse (the walls of
-   a slit under 0.05 mm are not slivers) and then with a looser weld (1e-3, 3e-3, 1e-2 mm,
-   at most 0.03 % of the diagonal): corners that belong together but differ by more than
-   1e-4 mm leave a crack at every seam. The worker then asks the kernel to merge shells that
-   overlap or touch (`mergeShells`: one Manifold union, only when the shells' boxes meet and
-   the union differs from the parts) and repairs the union again.
+   wound inward too and stays, and removes tiny shells. It also collapses tessellation
+   slivers (R1b): a triangle under 0.05 mm in altitude with an edge under 0.05 mm is merged
+   away only when it is needle-thin (longest edge at least 100 times its altitude) and long
+   enough to be a wall or stray needle (at least 0.5 mm). The thresholds sit at the measured
+   boundary, not in a clean gap: in the leg fixture, among candidates at least 0.5 mm long,
+   preserved aspects go up to 99.67:1 and collapsed ones begin at 100.34:1. In the leg
+   fixture's candidate pass (before collapse), short preserved candidates under the length
+   floor go up to 0.4999 mm; the needle-thin ones among them (aspect ≥100:1) reach
+   8 945:1 and 0.4994 mm, and the extreme strip (8 945:1) is 0.326 mm long at
+   (-8.98, -19.89, 13.98), outside the plug-lip region. The dense plug-lip rim
+   strips themselves are under 0.3 mm (longest 0.291 mm) and reach 373:1. The reference
+   hook's collapsed walls start at 2.272 mm and 101.9:1 (its 35 mm wall 0.021 mm wide is
+   about 1 640:1). Only long needles meeting both limits collapse: short or moderately thin
+   knife walls and micro parts are deliberately preserved for a faithful import, even where
+   the old uncapped collapse merged them. A result that is still open, or lost three shells as
+   debris, is repaired again, first without the sliver collapse (needle-thin slit walls
+   under 0.05 mm that R1b still collapses are not slivers) and then with a looser weld
+   (1e-3, 3e-3, 1e-2 mm, at most 0.03 % of the diagonal): corners that belong together but
+   differ by more than 1e-4 mm leave a crack at every seam. The worker then asks the kernel
+   to merge shells that overlap or touch (`mergeShells`: one Manifold union, only when the
+   shells' boxes meet and the union differs from the parts) and repairs the union again.
 3. `src/engine/topo/` builds the canonical edge table: vertex pair, dihedral
    angle, convexity, flags and per-edge `maxWidth` (half the nearest other edge's midpoint
    distance, bounded by the incident edges; an edge between coplanar faces, the diagonal of a
    triangulated face, is no obstacle: its midpoint 0.12 mm from a rim edge held that edge to a
-   tenth of its neighbours' width and notched the bevel).
+   tenth of its neighbours' width and notched the bevel). Dense tessellated rims are still
+   limited by that local rule: on the leg fixture's 480-edge convex plug-lip rim loop `maxWidth`
+   ranges 0.0029 / 0.0169 / 0.0889 mm (min / median / max), so a 0.2 mm bevel with Auto-limit
+   on clamps to 0.0071–0.0608 mm (median 0.0137 mm, volume change 0.010 mm³) and returns
+   NoError (watertight, manifold, one shell, all applied widths positive); with Auto-limit
+   off the planner still limits it to 0.0791 mm (volume change 0.084 mm³), likewise. Both
+   results exceed `CHECK_MAX_TRIANGLES` (93 034 triangles with Auto-limit on, 91 202 off), so
+   the in-editor crossing check is deferred: `crossingsChecked` is false,
+   `bevel.crossingsDeferred` is warned and `selfIntersections` reads 0 only by convention.
+   Counting crossings gives 376 pairs with Auto-limit on and 378 off; the fixture itself
+   already crosses before the bevel (raw source 383 pairs, repaired source 376, so import
+   does not create them). `inheritedCrossings.ts` locates each source crossing by its actual
+   triangle intersection segment or coplanar overlap polygon on a grid, and keeps a result
+   when every result crossing lies on or next to those source regions: the result is exported
+   with a warning instead of being blocked. A crossing the bevel adds away from the source
+   regions still blocks; the one-cell tolerance is a heuristic for slightly different
+   triangulation. Smoothing such a dense rim therefore needs Auto-limit off (or
+   a coarser mesh); the half-local-edge and midpoint terms of `maxWidth`, not the R1b
+   collapse, cause the conservative clamp.
 4. The worker keeps the source mesh, then posts render arrays and the edge
    table as transferable buffers (the table is the main thread's from here on;
    the worker never reads it again). It copies every buffer before transferring,
@@ -66,13 +98,15 @@ mesh instead of running the kernel again (a second run of a heavy bevel can come
 out different, since the kernel's narrower retries are given a time budget).
 
 Export is gated in the worker, not only in the UI: a result that is not watertight,
-has a zero-area triangle, or whose triangles cross is refused there (`exportGate.ts`),
-whatever the main thread believed about the preview it was showing. A result above
-`CHECK_MAX_TRIANGLES` (20 000) is not counted for crossings while it is edited
-(`crossingsChecked` is false, and the Checks section says so); the worker counts
-them before it writes, with a grid broad phase that costs about what the
-triangles do (a million of them take a few seconds). Only then is the result
-serialised to binary STL. The desktop shell asks the system where to save it
+has a zero-area triangle, or whose triangles the bevel made cross is refused there
+(`exportGate.ts`), whatever the main thread believed about the preview it was showing. Crossings are
+split by their actual intersection regions into the input mesh's existing pairs and pairs
+the bevel added (with one grid-cell of tolerance for retriangulation): the former are kept
+with a warning, the latter refuse the write. A result above `CHECK_MAX_TRIANGLES`
+(20 000) is not counted for crossings while it is edited (`crossingsChecked` is false,
+and the Checks section says so); the worker classifies them before it writes, with a
+grid broad phase that costs about what the triangles do (a million of them take a few
+seconds). Only then is the result serialised to binary STL. The desktop shell asks the system where to save it
 (`save_stl` in `src-tauri/src/lib.rs`; the bytes go over IPC as a raw body, not
 JSON); the web build downloads it.
 
@@ -229,8 +263,8 @@ either is given up (`lost`), not retried.
    a micron tall): the long edge of each is flipped where that leaves two sound triangles over
    the same four corners, and the short edge of a needle is collapsed, on the same terms; a triangle
    of no area is merged with the two beside it when its middle corner has only those (exact), and
-   as a last resort its middle corner is moved a few micrometres (a tenth of a hundred-millionth of
-   a cubic millimetre). Its limits shrink with a bevel narrower than 0.05 mm, whose own strip is as
+   as a last resort its middle corner is moved a few nanometres to a tenth of a micrometre (a tenth
+   of a hundred-millionth of a cubic millimetre). Its limits shrink with a bevel narrower than 0.05 mm, whose own strip is as
    thin as the slivers; the whole cleanup is tried first, then without the collapses, then with
    only the merges and the nudges (a flip across a warped quad changes the surface a little), and
    results of up to 250 000 triangles are at least searched for triangles of no area.
@@ -292,7 +326,11 @@ self-intersections, and fails when the shape drifts.
   the worker's only copy.
 - **Bounded UI work.** No O(n) pass over the full mesh per frame. The brush
   projects only feature edges, allocating nothing per edge, and tests occlusion
-  against a BVH of the source mesh. The work that grows with the model and used
+  against a BVH of the source mesh. Loop select walks a `LoopIndex` built once per
+  table and filter, reuses its scratch buffer and caches the last loop and
+  add/remove split, so moving along a rim neither scans the mesh nor re-uploads
+  an unchanged hover. Highlighted edges share geometry between their solid
+  depth-tested pass and their dotted occluded pass. The work that grows with the model and used
   to stop the page (that BVH, and the smooth-by-angle normals of every mesh
   shown, per preview) is done by the viewport's own worker (`meshWorker.ts`) above
   20 000 triangles; while a large part's BVH is still being built the brush shows
@@ -307,10 +345,10 @@ self-intersections, and fails when the shape drifts.
 | `src/engine/repair/` | Mesh repair pipeline: `repair.ts` (the steps), `holes.ts` / `holeFill.ts` (hole caps), `sheets.ts` (bodies that share an edge), `nesting.ts` (cavities) |
 | `src/engine/topo/` | Canonical edges (`edgeIndex.ts` is the typed hash both topology builders number them with), union-find, metadata |
 | `src/engine/exportGate.ts`, `resultCache.ts` | The export gate the worker applies, and the last-bevel cache that lets export reuse the preview |
-| `src/engine/bevel/` | Plan (`plan.ts`), sweeps and blends (`sweep.ts`), BVH (`bvh.ts`), boolean and validation (`kernel.ts`), closing of hairline steps (`stitch.ts`), sliver triangles (`slivers.ts`) |
+| `src/engine/bevel/` | Plan (`plan.ts`), sweeps and blends (`sweep.ts`), BVH (`bvh.ts`), boolean and validation (`kernel.ts`), self-intersection checks and source-inherited crossing regions (`selfIntersection.ts`, `inheritedCrossings.ts`), closing of hairline steps (`stitch.ts`), sliver triangles (`slivers.ts`) |
 | `src/engine/worker.ts` | Session state, job serialisation, epoch checks |
 | `src/engine/client.ts` | Main-thread façade, coalescing, timeouts, errors |
-| `src/viewport/` | three.js scene, edge overlay, selection brush (`brush.ts`, `surface.ts`, `useEdgeSelection.ts`), mesh worker for BVH and normals (`meshWorker.ts`, `meshClient.ts`) |
+| `src/viewport/` | three.js scene, edge overlay, selection brush and edge loops (`brush.ts`, `loop.ts`, `surface.ts`, `useEdgeSelection.ts`), mesh worker for BVH and normals (`meshWorker.ts`, `meshClient.ts`) |
 | `src/state/` | zustand store, live preview, export |
 | `src/app/` | Shell layout (stage beside the docked inspector) and global shortcuts |
 | `src/panels/` | Inspector, toolbar, hint bar, shortcuts dialog; `shortcuts.ts` is the one user-facing key map |

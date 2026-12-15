@@ -274,6 +274,12 @@ export class SceneController {
     this.invalidate();
   }
 
+  /** Show or hide the dotted occluded pass of highlighted selection edges. */
+  setShowOccludedEdges(on: boolean): void {
+    if (this.disposed) return;
+    this.edgeView.setShowOccludedEdges(on);
+  }
+
   /** Replace the overlay. Passing the same table again only refreshes the selection. */
   setEdges(table: EdgeTable | null, selection: Uint8Array | null): void {
     if (this.disposed) return;
@@ -530,6 +536,7 @@ export class SceneController {
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.edgeView.setResolution(width, height);
+    this.edgeView.refreshScale(this.pixelScale());
     this.invalidate();
   }
 

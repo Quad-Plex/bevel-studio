@@ -4,8 +4,10 @@
  * the worker (which has the last word), the inspector and the export command give
  * the same answer.
  *
- * `selfIntersections` is the kernel's count; it is 0 for a part too large for that
- * check, where watertightness remains the gate. `degenerateTriangles` is the count
+ * `selfIntersections` is the kernel's count of crossings the bevel added; pairs the
+ * input mesh already had are kept with a warning instead of blocking. It is 0 for a
+ * part too large for that check, where watertightness remains the gate.
+ * `degenerateTriangles` is the count
  * of zero-area triangles: a closed solid with one is not a mesh to write, and above
  * the kernel's cleanup limit it would otherwise pass through unnoticed.
  */

@@ -130,6 +130,33 @@ describe('exporting', () => {
     expect(exportStl).toHaveBeenCalledOnce();
   });
 
+  it('says when the input mesh\'s existing crossings were kept', async () => {
+    useApp.getState().setPreview({
+      mesh,
+      meta,
+      clampedEdges: 0,
+      stale: false,
+      warnings: [{
+        code: 'bevel.inheritedCrossings',
+        severity: 'warning',
+        message: 'The input mesh already contains 3 self-intersecting triangle pairs.',
+      }],
+      selfIntersections: 0,
+      bevelFaces: new Uint8Array(0),
+    });
+    vi.mocked(getEngine).mockReturnValue({
+      exportStl: vi.fn().mockResolvedValue({
+        bytes: new ArrayBuffer(12),
+        name: 'part-beveled.stl',
+        inheritedCrossings: 3,
+      }),
+    } as never);
+    vi.mocked(saveFile).mockResolvedValue({ kind: 'saved', where: 'part-beveled.stl' });
+
+    await exportModel();
+    expect(useApp.getState().notice?.text).toContain('kept the input mesh\'s existing crossings');
+  });
+
   it('stays dirty and silent when the save dialog is cancelled', async () => {
     vi.mocked(getEngine).mockReturnValue({
       exportStl: vi.fn().mockResolvedValue({

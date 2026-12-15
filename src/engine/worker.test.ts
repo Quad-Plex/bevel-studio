@@ -28,6 +28,16 @@ vi.mock('./bevel/kernel', async (importOriginal) => {
       if (width === 6) return { ...result, crossingsChecked: false, selfIntersections: 0 };
       if (width === 9) return { ...result, manifold: false, meta: { ...result.meta, watertight: false } };
       if (width === 8) return { ...result, selfIntersections: 3 };
+      // a deferred result that is the source itself: its crossings are all inherited
+      if (width === 4) {
+        return {
+          ...result,
+          crossingsChecked: false,
+          selfIntersections: 0,
+          mesh: args[0],
+          warnings: result.warnings.filter((warning) => warning.code !== 'bevel.inheritedCrossings'),
+        };
+      }
       // a closed result the kernel accepted with one zero-area triangle left in it
       if (width === 5) return { ...result, manifold: true, meta: { ...result.meta, watertight: true, degenerateTriangles: 1 } };
       return result;
@@ -177,5 +187,62 @@ describe('geometry worker', () => {
     if (hollow.type !== 'imported') throw new Error('did not import');
     expect(hollow.result.meta.volume).toBeCloseTo(24 ** 3 - 20 ** 3, 3);
     expect(hollow.result.warnings.map((warning) => warning.code)).not.toContain('shellsMerged');
+  });
+
+  it('writes a bevel whose only crossings were already in the input mesh', async () => {
+    // A closed cube with one corner pulled through the opposite face: topologically
+    // watertight, geometrically self-intersecting before Bevel Studio sees it.
+    const cube = makeCube(10);
+    const positions = new Float32Array(cube.positions);
+    positions[7 * 3 + 2] = -15;
+    const imported = await answer(send({ type: 'import', buffer: meshToStl({ positions, indices: cube.indices }), name: 'self-crossing.stl' }));
+    if (imported.type !== 'imported') throw new Error('the self-crossing cube did not import');
+    expect(imported.result.meta.watertight).toBe(true);
+
+    const table = imported.edges;
+    const flags = new Uint8Array(table.flags);
+    // One edge away from the folded corner: the small result keeps the source
+    // crossing, so this exercises the real kernel's small-result warning path.
+    const ids = Uint32Array.of(4);
+    expect(flags[4] & EDGE_CONVEX).toBeTruthy();
+    const small = await answer(
+      send({
+        type: 'export',
+        edges: ids,
+        params: { ...DEFAULT_BEVEL, width: 0.2, segments: 2 },
+        epoch: imported.epoch,
+        format: 'stl',
+      }),
+    );
+    expect(small.type).toBe('exported');
+    if (small.type === 'exported') expect(small.inheritedCrossings).toBeGreaterThan(0);
+
+    // The mocked width-4 result is deliberately deferred (above the checked size
+    // in a real part) and is the source itself, so this covers the worker's
+    // deferred classification path too.
+    const deferred = await answer(
+      send({
+        type: 'export',
+        edges: Uint32Array.of(4),
+        params: { ...DEFAULT_BEVEL, width: 4, segments: 2 },
+        epoch: imported.epoch,
+        format: 'stl',
+      }),
+    );
+    expect(deferred.type).toBe('exported');
+    if (deferred.type === 'exported') expect(deferred.inheritedCrossings).toBeGreaterThan(0);
+    // The cached result is now marked checked; a repeated export must still say
+    // how many source crossings it keeps.
+    const again = await answer(
+      send({
+        type: 'export',
+        edges: Uint32Array.of(4),
+        params: { ...DEFAULT_BEVEL, width: 4, segments: 2 },
+        epoch: imported.epoch,
+        format: 'stl',
+      }),
+    );
+    expect(again.type).toBe('exported');
+    if (again.type === 'exported') expect(again.inheritedCrossings).toBeGreaterThan(0);
   });
 });

@@ -108,8 +108,16 @@
   background: color-mix(in srgb, var(--danger) 14%, transparent);
 }
 
+.vp-brush[data-selection='loop'] {
+  border-style: dotted;
+}
+
 .vp-brush.is-active {
   border-style: dashed;
+}
+
+.vp-brush[data-selection='loop'].is-active {
+  border-style: dotted;
 }
 
 @media (prefers-reduced-motion: reduce) {

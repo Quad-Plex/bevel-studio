@@ -4,7 +4,45 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.12.0] — 2026-12-15
+
+A bevel-selection and import-fidelity release. Edge loops can be picked directly,
+occluded highlights read as dotted lines through the model, finely tessellated
+rims import without being mangled, and files whose input already crosses itself
+can be exported with a warning instead of being locked out.
+
+### Added
+
+- Loop select (`L`, or **Select mode → Loop** in the inspector): hovering a
+  feature edge previews its whole edge loop, including the part hidden behind
+  the model; a click adds the loop, right-click or `Alt`+click removes it, and
+  `[` / `]` resize the pick radius. Loops stop at endpoints and ambiguous
+  corners and never cross between convex and concave edges.
+- Dotted hidden edges (`H`, or the toolbar button, on by default): occluded
+  portions of selected and hovered edges draw as dotted lines through the
+  model. It applies to brush and loop hover layers, the selection fat lines and
+  their large-selection thin fallback, keeping dot spacing constant on screen.
+
+### Fixed
+
+- Importing a finely tessellated curved rim no longer makes it jagged. Sliver
+  collapse (R1b) now only collapses long needle-thin triangles (at least
+  0.5 mm long and 100 times longer than their altitude) instead of every
+  triangle with an altitude or edge under 0.05 mm. `distance_leg_oche
+  improved_v2.stl` keeps all 2,060 sharp plug-lip edges and imports 86,044 of
+  its 86,398 triangles watertight (69,904 before), with no spurious spikes
+  around the rim. The reference hook repair and acceptance numbers are
+  unchanged.
+- Viewport shading of dense fine rims and sharp micro-features no longer shows
+  sawtooth teeth: the hairline-step normal override now only applies when all
+  three corners of a thin triangle see consistent reference surfaces.
+- A file that already crosses itself can now be beveled and exported: its
+  existing crossing triangle pairs are kept and reported as a warning, while
+  any crossing the bevel adds still blocks the write. The export notice says
+  when inherited crossings were kept.
+- Tiny zero-area triangles left in a very dense bevel result are now nudged
+  away even when their altitude is above the large-result sliver threshold, so
+  a clean result no longer fails the export gate on a triangle below 1e-8 mm².
 
 ## [0.11.1] — 2026-12-04
 

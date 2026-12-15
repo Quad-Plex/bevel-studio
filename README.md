@@ -47,14 +47,19 @@ desktop app, or in the browser.
    are unioned on import, and a hollow part keeps its cavity.
 2. **Pick the edges.** Once the repaired mesh is closed, the outside edges worth
    rounding are selected for you. A brush adds more: click or drag to add,
-   right-click to remove. Hold <kbd>Space</kbd> to rotate the view without
-   leaving the brush.
+   right-click to remove. Press <kbd>L</kbd> for loop select: hovering an edge
+   previews its whole loop, including the dotted part hidden behind the model;
+   a left click adds the whole loop, right-click or <kbd>Alt</kbd>+click removes
+   it, and dragging does not paint further loops. <kbd>H</kbd> toggles those
+   dotted hidden portions of highlighted edges. Hold <kbd>Space</kbd> to rotate
+   the view without leaving the brush.
 3. **Set the bevel.** Width, segments and profile update the preview as you drag.
    <kbd>C</kbd> flips between the original and the result.
 4. **Check and export.** The inspector tells you whether the result is watertight,
    how much volume changed, and how many edges had to be narrowed or skipped. Export
    with <kbd>Ctrl</kbd>+<kbd>S</kbd>. A result that is not watertight, has a
-   zero-area triangle, or whose triangles cross will not be written.
+   zero-area triangle, or crosses itself in a way the bevel added will not be
+   written; crossings already in the input are kept and warned about.
 
 Outside edges are rounded and inside edges get a fillet. A chain of edges becomes
 one smooth sweep, including around curves cut into many small facets, and corners
@@ -67,14 +72,17 @@ bevel never grows wider than the wall or gap next to it (*Auto-limit width*).
 
 | | |
 |---|---|
-| Add / remove edges | Click or drag / right-click, drag, or `Alt` + click |
-| Brush size | `[` and `]` |
+| Add edges | Click adds the edges under the brush, or the whole loop in loop mode; drag paints edges in brush mode only |
+| Remove edges | Right-click or `Alt` + click removes the edges or loop; right-drag paints removals in brush mode only |
+| Loop select / brush mode | `L` |
+| Brush size (pick radius in loop mode) | `[` and `]` |
 | Select / deselect all detected outside edges | `A` / `Shift` + `A` |
 | Undo / redo the selection | `Ctrl` + `Z` / `Ctrl` + `Shift` + `Z` (or `Ctrl` + `Y`) |
-| Orbit | Hold `Space` and drag, or the Orbit tool (`R`); `S` goes back to the brush |
+| Orbit | Hold `Space` and drag, or the Orbit tool (`R`); `S` returns to select |
 | Pan / zoom | Middle-drag / wheel, towards the cursor |
 | Fit the model | `F`, or double-click empty space |
 | Original or bevel | `C` |
+| Dotted hidden edges | `H`, or the toolbar button |
 | Triangle wireframe | `W` |
 | Open / export | `Ctrl` + `O` / `Ctrl` + `S` |
 
@@ -115,9 +123,17 @@ which has to be served from the root of its origin.
 - Corners that mix outside and inside bevels are mitred in a few uncommon
   combinations. The inspector says when that happens.
 - With *Auto-limit width* off, a bevel can cut through a thin wall.
+- Rims cut into many tiny facets get small *Auto-limit* widths from their local
+  geometry; turn Auto-limit off for a wider bevel where the kernel can bridge
+  the short edges.
 - A result of more than 20 000 triangles is not checked for crossing triangles
-  while you edit; that check runs when you export.
+  while you edit; that check runs when you export. Crossings the input STL
+  already had are kept and reported as a warning; only crossings the bevel adds
+  block the export.
 - Undo covers the edge selection, not the bevel settings.
+- Loop select walks the straightest continuation at each vertex, so rims and
+  chains close or follow their natural path; it stops where several edges meet
+  at a symmetric corner, such as a box corner.
 - The browser tab warns before closing with a changed edge selection, and any
   build warns before opening another file over one.
 

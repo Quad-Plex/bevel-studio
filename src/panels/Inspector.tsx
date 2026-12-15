@@ -4,7 +4,14 @@ import { CheckIcon, DownloadIcon, FileIcon, FolderOpenIcon, WarningIcon } from '
 import { formatDelta, formatNumber } from '../ui/format';
 import { exportBlocker } from '../engine/exportGate';
 import { DEFAULT_BEVEL, type MeshWarning, type RepairRecord } from '../engine/types';
-import { BRUSH_MAX, BRUSH_MIN, countCandidates, countSelected, useApp } from '../state/store';
+import {
+  BRUSH_MAX,
+  BRUSH_MIN,
+  countCandidates,
+  countSelected,
+  useApp,
+  type SelectionMode,
+} from '../state/store';
 import { exportModel } from '../state/export';
 import { checksStatus } from './checks';
 import { Notes, type Note } from './Notes';
@@ -16,6 +23,11 @@ const BRUSH_OPTIONS = [
   { value: 'all', label: 'All' },
   { value: 'outside', label: 'Outside' },
   { value: 'inside', label: 'Inside' },
+];
+
+const SELECT_MODE_OPTIONS = [
+  { value: 'brush', label: 'Brush' },
+  { value: 'loop', label: 'Loop' },
 ];
 
 /**
@@ -43,6 +55,9 @@ export function Inspector() {
   const showPreview = useApp((state) => state.showPreview);
   const brush = useApp((state) => state.brush);
   const setBrush = useApp((state) => state.setBrush);
+  const selectionMode = useApp((state) => state.selectionMode);
+  const setSelectionMode = useApp((state) => state.setSelectionMode);
+  const setTool = useApp((state) => state.setTool);
   const selectSharp = useApp((state) => state.selectSharp);
   const clearSelection = useApp((state) => state.clearSelection);
   const requestOpen = useApp((state) => state.requestOpen);
@@ -181,6 +196,20 @@ export function Inspector() {
           </div>
 
           <div className="field-inline">
+            <span className="bs-field__label">Select mode</span>
+            <Segmented
+              size="sm"
+              label="Select mode"
+              value={selectionMode}
+              options={SELECT_MODE_OPTIONS}
+              onChange={(mode) => {
+                setSelectionMode(mode as SelectionMode);
+                setTool('select');
+              }}
+            />
+          </div>
+
+          <div className="field-inline">
             <span className="bs-field__label">Brush picks</span>
             <Segmented
               size="sm"
@@ -192,7 +221,7 @@ export function Inspector() {
           </div>
 
           <Slider
-            label="Brush size"
+            label={selectionMode === 'loop' ? 'Pick radius' : 'Brush size'}
             value={brush.radius}
             min={BRUSH_MIN}
             max={BRUSH_MAX}

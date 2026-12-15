@@ -3,6 +3,7 @@ import {
   BrushIcon,
   FitIcon,
   HelpIcon,
+  HiddenEdgesIcon,
   OrbitIcon,
   RedoIcon,
   SmoothShadeIcon,
@@ -36,6 +37,8 @@ export function Toolbar() {
   const hasPreview = useApp((state) => state.preview !== null);
   const showWireframe = useApp((state) => state.showWireframe);
   const setShowWireframe = useApp((state) => state.setShowWireframe);
+  const showOccludedEdges = useApp((state) => state.showOccludedEdges);
+  const setShowOccludedEdges = useApp((state) => state.setShowOccludedEdges);
   const smooth = useApp((state) => state.params.smoothing === 'creased');
   const setParams = useApp((state) => state.setParams);
   const setHelpOpen = useApp((state) => state.setHelpOpen);
@@ -104,6 +107,13 @@ export function Toolbar() {
           tooltipSide="bottom"
           active={showWireframe}
           onClick={() => setShowWireframe(!showWireframe)}
+        />
+        <IconButton
+          label="Dotted hidden edges (H)"
+          icon={<HiddenEdgesIcon />}
+          tooltipSide="bottom"
+          active={showOccludedEdges}
+          onClick={() => setShowOccludedEdges(!showOccludedEdges)}
         />
         <IconButton
           label={smooth ? 'Smooth shading: creased at 30°' : 'Flat shading'}

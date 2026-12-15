@@ -2,7 +2,7 @@
 import { parseStl } from './io/stl';
 import { analyzeMesh, analyzeParsedStl } from './analyze';
 import { bevelMesh, initKernel, meshToStl, mergeShells, releaseMesh, type BevelKernelResult } from './bevel/kernel';
-import { countSelfIntersections } from './bevel/selfIntersection';
+import { classifyCrossings } from './bevel/inheritedCrossings';
 import { exportBlocker } from './exportGate';
 import { edgeTableToBuffers, type WorkerRequest, type WorkerResponse } from './protocol';
 import { LastResult } from './resultCache';
@@ -172,12 +172,37 @@ async function exportStl(request: Extract<WorkerRequest, { type: 'export' }>): P
 
   progress('Applying bevel', 0.3, request.id);
   const result = bevel(source, request);
+  let inheritedCrossings = 0;
   // A result too large to be checked for crossing triangles while it was edited
   // is checked now, before anything is written (the answer is kept with it).
   if (result.manifold && result.meta.watertight && !result.crossingsChecked) {
     progress('Checking for crossing triangles', 0.6, request.id);
-    result.selfIntersections = countSelfIntersections(result.mesh);
+    // Only crossings the bevel added are defects. The source may already cross
+    // itself; those pairs are kept as a warning, not a reason to lose the export.
+    const classified = classifyCrossings(source, result.mesh);
+    result.selfIntersections = classified.introduced;
+    inheritedCrossings = classified.inherited;
     result.crossingsChecked = true;
+  } else if (
+    result.manifold &&
+    result.meta.watertight &&
+    result.warnings.some((warning) => warning.code === 'bevel.inheritedCrossings')
+  ) {
+    // The preview classified a small result; the export reports what it kept too.
+    inheritedCrossings = classifyCrossings(source, result.mesh).inherited;
+  }
+  // Keep the fact on the cached result too: a repeated export of a part whose
+  // source is too large for preview classification must warn again.
+  if (
+    inheritedCrossings > 0 &&
+    result.manifold &&
+    !result.warnings.some((warning) => warning.code === 'bevel.inheritedCrossings')
+  ) {
+    result.warnings.push({
+      code: 'bevel.inheritedCrossings',
+      severity: 'warning',
+      message: `The exported result keeps ${inheritedCrossings} crossing triangle pair(s) from the input mesh.`,
+    });
   }
   // The last word on the export gate: the main thread checks the preview it has,
   // which may be a step behind the parameters this job carries. A zero-area
@@ -195,7 +220,16 @@ async function exportStl(request: Extract<WorkerRequest, { type: 'export' }>): P
   progress('Writing STL', 0.85, request.id);
 
   const bytes = meshToStl(result.mesh);
-  post({ id: request.id, type: 'exported', bytes, name: `${sourceName}-beveled.stl` }, [bytes]);
+  post(
+    {
+      id: request.id,
+      type: 'exported',
+      bytes,
+      name: `${sourceName}-beveled.stl`,
+      inheritedCrossings,
+    },
+    [bytes],
+  );
 }
 
 /** Bevel the open document for a preview or export job, or hand back the last result when it is the same job. */

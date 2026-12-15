@@ -143,7 +143,10 @@ export class EngineClient {
     });
   }
 
-  async exportStl(edges: Uint32Array, params: BevelParams): Promise<{ bytes: ArrayBuffer; name: string }> {
+  async exportStl(
+    edges: Uint32Array,
+    params: BevelParams,
+  ): Promise<{ bytes: ArrayBuffer; name: string; inheritedCrossings: number }> {
     if (this.recovering) await this.recovering;
     const copy = edges.slice();
     const id = this.seq++;
@@ -152,7 +155,11 @@ export class EngineClient {
       [copy.buffer],
     );
     const message = (await this.wait(id, 'export')) as Extract<WorkerResponse, { type: 'exported' }>;
-    return { bytes: message.bytes, name: message.name };
+    return {
+      bytes: message.bytes,
+      name: message.name,
+      inheritedCrossings: message.inheritedCrossings ?? 0,
+    };
   }
 
   dispose(): void {
