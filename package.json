@@ -40,7 +40,7 @@
     "manifold-3d": "^3.5.5",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "three": "^0.187.0",
+    "three": "^0.188.0",
     "zustand": "^5.1.0"
   },
   "devDependencies": {
@@ -48,7 +48,7 @@
     "@types/node": "^26.6.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
-    "@types/three": "^0.187.0",
+    "@types/three": "^0.188.0",
     "@vitejs/plugin-react": "^6.3.0",
     "puppeteer-core": "^25.17.0",
     "tsx": "^4.23.15",
